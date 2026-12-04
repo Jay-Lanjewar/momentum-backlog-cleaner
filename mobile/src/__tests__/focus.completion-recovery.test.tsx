@@ -14,22 +14,67 @@
 
 import React from "react";
 import { render, screen, fireEvent, act, waitFor } from "@testing-library/react-native";
-import { Alert, Animated, BackHandler } from "react-native";
+import { Alert, Animated, AppState, BackHandler, Text, TouchableOpacity, View, type AppStateStatus } from "react-native";
+import * as focusPersistence from "@/focus/focusSessionPersistence";
+import { requestFocusExitNavigation } from "@/focus/focusExitNavigationGuard";
+import { useAuthStore } from "@/store/useAuthStore";
+
+const mockReact = React;
+const mockNativeComponents = { Text, TouchableOpacity, View };
 
 const mockReplace = jest.fn();
 const mockPush = jest.fn();
 const mockBack = jest.fn();
+const mockDispatch = jest.fn();
+const mockNavigationListeners: Record<string, (event: any) => void> = {};
+const mockParentListeners: Record<string, (event: any) => void> = {};
+const mockRootRoutes = [
+  { key: "today-key", name: "(today)" }, { key: "work-key", name: "(work)" },
+  { key: "plan-key", name: "(plan)" }, { key: "progress-key", name: "(progress)" },
+  { key: "me-key", name: "(me)" },
+];
+const mockParentNavigation = {
+  addListener: jest.fn((name: string, listener: (event: any) => void) => {
+    mockParentListeners[name] = listener;
+    return jest.fn();
+  }),
+  getState: () => ({ routes: mockRootRoutes }),
+  navigate: jest.fn(),
+};
+const mockNavigation = {
+  addListener: jest.fn((name: string, listener: (event: any) => void) => {
+    mockNavigationListeners[name] = listener;
+    return jest.fn();
+  }),
+  getParent: () => mockParentNavigation,
+  isFocused: jest.fn(() => true),
+  dispatch: mockDispatch,
+  popToTop: jest.fn(),
+};
 let mockFocusedElapsedMs = 60_000;
 let mockSetFocusedElapsedMs: (value: number) => void = () => {};
+const mockPauseForChallenge = jest.fn();
 
 jest.mock("expo-router", () => ({
   useFocusEffect: jest.fn(),
   useLocalSearchParams: jest.fn(),
+  useNavigation: () => mockNavigation,
   useRouter: () => ({
     replace: mockReplace,
     push: mockPush,
     back: mockBack,
   }),
+}));
+
+jest.mock("@/components/focus/FocusShieldChallenge", () => ({
+  FocusShieldChallenge: ({ onCorrect, onClose, onLeaveIncomplete, onEmergencyExit }: any) => {
+    return mockReact.createElement(mockNativeComponents.View, null,
+      mockReact.createElement(mockNativeComponents.TouchableOpacity, { onPress: onCorrect }, mockReact.createElement(mockNativeComponents.Text, null, "Test challenge correct")),
+      mockReact.createElement(mockNativeComponents.TouchableOpacity, { onPress: onClose }, mockReact.createElement(mockNativeComponents.Text, null, "Test return to Focus")),
+      mockReact.createElement(mockNativeComponents.TouchableOpacity, { onPress: onLeaveIncomplete }, mockReact.createElement(mockNativeComponents.Text, null, "Test leave incomplete")),
+      mockReact.createElement(mockNativeComponents.TouchableOpacity, { onPress: onEmergencyExit }, mockReact.createElement(mockNativeComponents.Text, null, "Test emergency exit")),
+    );
+  },
 }));
 
 jest.mock("expo-keep-awake", () => ({
@@ -64,8 +109,15 @@ jest.mock("expo-haptics", () => ({
 jest.mock("@/hooks/useFocusLock", () => {
   const ReactModule = require("react");
   return {
-    useFocusLock: (totalDurationMs: number) => {
-      const [phase, setPhase] = ReactModule.useState("focusing");
+    useFocusLock: (totalDurationMs: number, enabled = true, recovery?: { record: focusPersistence.DurableFocusSession | null }) => {
+      const [phase, setPhase] = ReactModule.useState(enabled
+        ? recovery?.record?.state === "completion_pending" ? "completion_pending" : recovery?.record ? "recovery_pending" : "focusing"
+        : "entering");
+      ReactModule.useEffect(() => {
+        setPhase(enabled
+          ? recovery?.record?.state === "completion_pending" ? "completion_pending" : recovery?.record ? "recovery_pending" : "focusing"
+          : "entering");
+      }, [enabled, recovery?.record]);
       const [focusedElapsedMs, setFocusedElapsedMs] = ReactModule.useState(
         mockFocusedElapsedMs,
       );
@@ -76,7 +128,7 @@ jest.mock("@/hooks/useFocusLock", () => {
         focusedElapsedMs,
         remainingMs,
         pause: ReactModule.useCallback(() => setPhase("paused_by_user"), []),
-        pauseForChallenge: ReactModule.useCallback(() => setPhase("paused_by_user"), []),
+        pauseForChallenge: ReactModule.useCallback(() => { mockPauseForChallenge(); setPhase("paused_by_user"); }, []),
         resume: ReactModule.useCallback(() => setPhase("focusing"), []),
         markCompletionPending: ReactModule.useCallback(() => setPhase("completion_pending"), []),
         complete: ReactModule.useCallback(() => setPhase("complete"), []),
@@ -92,6 +144,18 @@ jest.mock("@/hooks/useFocusLock", () => {
 const mockMutate = jest.fn();
 const mockFocusLifecycleMutateAsync = jest.fn();
 let mockSetIsPending: (v: boolean) => void = () => {};
+
+class FocusTestStorage implements Storage {
+  private values = new Map<string, string>();
+  get length() { return this.values.size; }
+  clear() { this.values.clear(); }
+  getItem(key: string) { return this.values.get(key) ?? null; }
+  key(index: number) { return [...this.values.keys()][index] ?? null; }
+  removeItem(key: string) { this.values.delete(key); }
+  setItem(key: string, value: string) { this.values.set(key, String(value)); }
+}
+const focusTestStorage = new FocusTestStorage();
+Object.defineProperty(globalThis, "localStorage", { configurable: true, value: focusTestStorage });
 
 jest.mock("@/services/hooks", () => {
   const ReactModule = require("react");
@@ -146,6 +210,7 @@ jest.mock("@/components/adaptive/AdaptiveChangeGroup", () => ({
 
 const FocusModeScreen = require("@/app/(app)/(today)/focus").default;
 const { useLocalSearchParams } = require("expo-router");
+const clearFocusSessionSpy = jest.spyOn(focusPersistence, "clearFocusSession");
 
 // Install persistent spies once — never mockRestore (avoids cross-test pollution)
 const alertSpy = jest
@@ -153,6 +218,12 @@ const alertSpy = jest
   .mockImplementation(() => undefined);
 
 let backHandler: (() => boolean | null | undefined) | null = null;
+let appStateListener: ((state: AppStateStatus) => void) | null = null;
+
+const appStateSpy = jest.spyOn(AppState, "addEventListener").mockImplementation(((event, callback) => {
+  if (event === "change") appStateListener = callback;
+  return { remove: jest.fn() };
+}) as typeof AppState.addEventListener);
 
 const backSpy = jest
   .spyOn(BackHandler, "addEventListener")
@@ -215,6 +286,7 @@ function getAlertCall(title: string) {
 
 async function pressFinishEarlyAndConfirm() {
   await fireEvent.press(screen.getByText("Finish Early"));
+  await fireEvent.press(screen.getByText("Test challenge correct"));
   const call = getAlertCall("Finish Early?");
   expect(call).toBeTruthy();
   await act(async () => {
@@ -235,20 +307,40 @@ async function triggerBackHandler() {
 }
 
 beforeEach(() => {
+  focusTestStorage.clear();
+  useAuthStore.setState({
+    isAuthenticated: true,
+    isLoading: false,
+    user: { id: "focus-test-user" } as any,
+  });
   mockFocusedElapsedMs = 60_000;
+  mockPauseForChallenge.mockClear();
   mockSetFocusedElapsedMs = () => {};
   alertSpy.mockClear();
   backSpy.mockClear();
   mockReplace.mockClear();
   mockPush.mockClear();
   mockBack.mockClear();
+  clearFocusSessionSpy.mockClear();
+  mockDispatch.mockClear();
+  mockNavigation.popToTop.mockClear();
+  mockParentNavigation.navigate.mockClear();
+  mockNavigation.isFocused.mockReturnValue(true);
+  Object.keys(mockNavigationListeners).forEach((key) => delete mockNavigationListeners[key]);
+  Object.keys(mockParentListeners).forEach((key) => delete mockParentListeners[key]);
   mockMutate.mockClear();
   mockFocusLifecycleMutateAsync.mockReset().mockImplementation(async ({ action }: { action: string }) => ({
-    state: action === "recover" ? "paused" : "running",
+    state: action === "recover" ? "paused" : action === "cancel" ? "cancelled" : "running",
   }));
   mockSetIsPending = () => {};
   completeCallbacks = {};
   backHandler = null;
+  appStateListener = null;
+
+  appStateSpy.mockImplementation(((event, callback) => {
+    if (event === "change") appStateListener = callback;
+    return { remove: jest.fn() };
+  }) as typeof AppState.addEventListener);
 
   backSpy.mockImplementation(((event: string, handler: any) => {
     if (event === "hardwareBackPress") {
@@ -266,21 +358,183 @@ beforeEach(() => {
 });
 
 describe("C1 - Leave is truthful", () => {
+  it("blocks backend start until an unfinished checkpoint decision is made", async () => {
+    focusPersistence.saveFocusSession({
+      version: 1, userId: "focus-test-user", sessionId: "sess-1", snapshotId: "snap-1",
+      generation: "generation-focus-test-0001", totalDurationMs: 3_600_000, accumulatedMs: 90_000,
+      state: "paused", updatedAt: "2026-11-27T00:00:00.000Z",
+    });
+    await renderFocus();
+    expect(screen.getByText("An unfinished Focus session was found")).toBeTruthy();
+    expect(screen.getByText("Review and recover this session")).toBeTruthy();
+    expect(mockFocusLifecycleMutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("requires an explicit recovery choice for an exact matching checkpoint", async () => {
+    focusPersistence.saveFocusSession({
+      version: 1, userId: "focus-test-user", sessionId: "sess-1", snapshotId: "snap-1",
+      generation: "generation-focus-test-0002", totalDurationMs: 3_600_000, accumulatedMs: 90_000,
+      state: "paused", updatedAt: "2026-11-27T00:00:00.000Z",
+    });
+    await renderFocus();
+    await fireEvent.press(screen.getByText("Review and recover this session"));
+    expect(await screen.findByText("Recover and resume")).toBeTruthy();
+    expect(mockFocusLifecycleMutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("never offers recovery for a checkpoint from a different plan snapshot", async () => {
+    focusPersistence.saveFocusSession({
+      version: 1, userId: "focus-test-user", sessionId: "sess-1", snapshotId: "old-snapshot",
+      generation: "generation-focus-test-0003", totalDurationMs: 3_600_000, accumulatedMs: 90_000,
+      state: "paused", updatedAt: "2026-11-27T00:00:00.000Z",
+    });
+    await renderFocus();
+    expect(screen.getByText(/another session or plan snapshot/)).toBeTruthy();
+    expect(screen.queryByText("Review and recover this session")).toBeNull();
+    expect(screen.getByText("Start a separate new session")).toBeTruthy();
+    expect(mockFocusLifecycleMutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("shows the read-only identity comparison panel for an unfinished checkpoint in development", async () => {
+    focusPersistence.saveFocusSession({
+      version: 1, userId: "focus-test-user", sessionId: "old-session", snapshotId: "old-snapshot",
+      generation: "generation-focus-diagnostics-0001", totalDurationMs: 2_700_000, accumulatedMs: 64_723,
+      state: "paused", updatedAt: "2026-11-27T00:00:00.000Z",
+    });
+    focusPersistence.saveFocusSession({
+      version: 1, userId: "focus-test-user", sessionId: "another-session", snapshotId: "another-snapshot",
+      generation: "generation-focus-diagnostics-0002", totalDurationMs: 1_800_000, accumulatedMs: 20_000,
+      state: "running", updatedAt: "2026-11-27T00:01:00.000Z",
+    });
+
+    await renderFocus();
+
+    expect(screen.getAllByTestId("focus-recovery-identity-diagnostics")).toHaveLength(2);
+    expect(screen.getAllByTestId("focus-recovery-identity-diagnostics-toggle")).toHaveLength(2);
+    expect(screen.queryByTestId("focus-recovery-identity-diagnostics-details")).toBeNull();
+    await fireEvent.press(screen.getAllByTestId("focus-recovery-identity-diagnostics-toggle")[0]);
+    expect(screen.getAllByTestId("focus-recovery-identity-diagnostics-details")).toHaveLength(2);
+    expect(screen.getAllByText("sessionId matches: false")).toHaveLength(2);
+    expect(screen.getAllByText("snapshotId matches: false")).toHaveLength(2);
+    expect(screen.getAllByText("duration matches: false")).toHaveLength(2);
+    expect(screen.getAllByText("overall recovery eligibility: blocked by local identity mismatch")).toHaveLength(2);
+    expect(screen.getAllByText("storage key version: v2")).toHaveLength(2);
+    expect(screen.getAllByText("multiple unfinished checkpoints: true")).toHaveLength(2);
+    expect(screen.getAllByText("exact blocked reason: Blocked because sessionId differs, snapshotId differs, duration differs.")).toHaveLength(2);
+    expect(screen.getByText("Start a separate new session")).toBeTruthy();
+    expect(screen.getByText("Return to Today")).toBeTruthy();
+    await fireEvent.press(screen.getAllByTestId("focus-recovery-identity-diagnostics-toggle")[0]);
+    expect(screen.queryByTestId("focus-recovery-identity-diagnostics-details")).toBeNull();
+  });
+
+  it("renders recovery actions before the collapsed diagnostics panel", async () => {
+    focusPersistence.saveFocusSession({
+      version: 1, userId: "focus-test-user", sessionId: "sess-1", snapshotId: "snap-1",
+      generation: "generation-focus-layout-0001", totalDurationMs: 3_600_000, accumulatedMs: 90_000,
+      state: "paused", updatedAt: "2026-11-27T00:00:00.000Z",
+    });
+    const view = await renderFocus();
+    const rendered = JSON.stringify(view.toJSON());
+    expect(rendered.indexOf("Review and recover this session")).toBeGreaterThanOrEqual(0);
+    expect(rendered.indexOf("Review and recover this session")).toBeLessThan(rendered.indexOf("Developer recovery identity diagnostics"));
+    expect(screen.queryByTestId("focus-recovery-identity-diagnostics-details")).toBeNull();
+    const recoveryScroll = screen.getByTestId("focus-recovery-scroll");
+    expect(recoveryScroll.props.nestedScrollEnabled).toBe(true);
+    expect(recoveryScroll.props.contentContainerStyle).toEqual(expect.objectContaining({ flexGrow: 1, paddingBottom: 40 }));
+  });
+
+  it("does not render the recovery diagnostics panel when the production dev flag is false", async () => {
+    focusPersistence.saveFocusSession({
+      version: 1, userId: "focus-test-user", sessionId: "old-session", snapshotId: "old-snapshot",
+      generation: "generation-focus-diagnostics-0003", totalDurationMs: 2_700_000, accumulatedMs: 64_723,
+      state: "paused", updatedAt: "2026-11-27T00:00:00.000Z",
+    });
+    const previousDev = (globalThis as any).__DEV__;
+    Object.defineProperty(globalThis, "__DEV__", { configurable: true, value: false });
+    try {
+      await renderFocus();
+      expect(screen.queryByTestId("focus-recovery-identity-diagnostics")).toBeNull();
+    } finally {
+      Object.defineProperty(globalThis, "__DEV__", { configurable: true, value: previousDev });
+    }
+  });
+
+  it("cancels the backend session before removing the local checkpoint", async () => {
+    focusPersistence.saveFocusSession({
+      version: 1, userId: "focus-test-user", sessionId: "old-session", snapshotId: "old-snapshot",
+      generation: "generation-focus-test-0004", totalDurationMs: 3_600_000, accumulatedMs: 90_000,
+      state: "paused", updatedAt: "2026-11-27T00:00:00.000Z",
+    });
+    await renderFocus();
+    await fireEvent.press(screen.getByText("Discard older local checkpoint…"));
+    const discardDialog = alertSpy.mock.calls.find((call) => call[0] === "Discard older checkpoint?") as any[];
+    expect(discardDialog).toBeTruthy();
+    mockFocusLifecycleMutateAsync.mockImplementationOnce(async (request: any) => {
+      expect(focusPersistence.inspectFocusSessions("focus-test-user").records).toHaveLength(1);
+      expect(request).toEqual(expect.objectContaining({
+        action: "cancel",
+        session_id: "old-session",
+        snapshot_id: "old-snapshot",
+        generation: "generation-focus-test-0004",
+      }));
+      return { state: "cancelled" };
+    });
+    await act(async () => discardDialog[2][1].onPress());
+    await waitFor(() => expect(focusPersistence.inspectFocusSessions("focus-test-user").records).toEqual([]));
+    expect(screen.getByText("Start a new Focus session?")).toBeTruthy();
+    expect(mockMutate).not.toHaveBeenCalled();
+    expect(mockFocusLifecycleMutateAsync).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves a checkpoint and shows actionable error when backend cancellation fails", async () => {
+    focusPersistence.saveFocusSession({
+      version: 1, userId: "focus-test-user", sessionId: "old-session", snapshotId: "old-snapshot",
+      generation: "generation-focus-test-cancel-failure", totalDurationMs: 3_600_000,
+      accumulatedMs: 90_000, state: "paused", updatedAt: "2026-11-27T00:00:00.000Z",
+    });
+    mockFocusLifecycleMutateAsync.mockRejectedValueOnce(new Error("offline"));
+    await renderFocus();
+    await fireEvent.press(screen.getByText("Discard older local checkpoint…"));
+    const discardDialog = alertSpy.mock.calls.find((call) => call[0] === "Discard older checkpoint?") as any[];
+
+    await act(async () => discardDialog[2][1].onPress());
+
+    expect(focusPersistence.inspectFocusSessions("focus-test-user").records).toHaveLength(1);
+    expect(await screen.findByText(/Couldn't cancel this Focus session/)).toBeTruthy();
+    expect(mockMutate).not.toHaveBeenCalled();
+  });
+
+  it("sends explicit intent before starting a separate generation over a paused checkpoint", async () => {
+    focusPersistence.saveFocusSession({
+      version: 1, userId: "focus-test-user", sessionId: "sess-1", snapshotId: "snap-1",
+      generation: "generation-focus-test-replacement", totalDurationMs: 3_600_000,
+      accumulatedMs: 90_000, state: "paused", updatedAt: "2026-11-27T00:00:00.000Z",
+    });
+    await renderFocus();
+
+    await fireEvent.press(screen.getByText("Start a separate new session"));
+
+    await waitFor(() => expect(mockFocusLifecycleMutateAsync).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "start",
+        replace_paused_session: true,
+      }),
+    ));
+  });
+
   it("leave text explains local focused-time recovery", async () => {
     await renderFocus();
     await triggerBackHandler();
-
-    const call = getAlertCall("Leave Focus Session?");
-    expect(call).toBeTruthy();
-    expect((call as any[])[1]).toMatch(/saved on this device/i);
-    expect((call as any[])[1]).toMatch(/recover/i);
+    expect(screen.getByText("Test challenge correct")).toBeTruthy();
+    expect(getAlertCall("Leave Focus?")).toBeFalsy();
   });
 
-  it("leaving does not call completeSession()", async () => {
+  it("a correct answer still requires explicit confirmation and leaving does not complete the session", async () => {
     await renderFocus();
     await triggerBackHandler();
+    await fireEvent.press(screen.getByText("Test challenge correct"));
 
-    const call = getAlertCall("Leave Focus Session?") as any[];
+    const call = getAlertCall("Leave Focus?") as any[];
     const leaveButton = call[2].find((b: any) => b.text === "Leave");
     expect(leaveButton).toBeTruthy();
 
@@ -290,6 +544,189 @@ describe("C1 - Leave is truthful", () => {
 
     expect(mockMutate).not.toHaveBeenCalled();
     expect(mockBack).toHaveBeenCalled();
+  });
+
+  it("cancelling the exit confirmation resumes the same paused session", async () => {
+    await renderFocus();
+    await triggerBackHandler();
+    await fireEvent.press(screen.getByText("Test challenge correct"));
+    const call = getAlertCall("Leave Focus?") as any[];
+    await act(async () => call[2][0].onPress());
+    await waitFor(() => expect(screen.getByText("Pause")).toBeTruthy());
+    expect(mockFocusLifecycleMutateAsync).toHaveBeenCalledWith(expect.objectContaining({ action: "resume", session_id: "sess-1" }));
+    expect(mockMutate).not.toHaveBeenCalled();
+  });
+
+  it("dismissing the gate returns to the same Focus session", async () => {
+    await renderFocus();
+    await triggerBackHandler();
+    await fireEvent.press(screen.getByText("Test return to Focus"));
+    await waitFor(() => expect(screen.getByText("Pause")).toBeTruthy());
+    expect(mockBack).not.toHaveBeenCalled();
+    expect(mockParentNavigation.navigate).not.toHaveBeenCalled();
+    expect(mockMutate).not.toHaveBeenCalled();
+  });
+
+  it("Finish Early opens no completion confirmation until after the challenge is answered", async () => {
+    await renderFocus();
+    await fireEvent.press(screen.getByText("Finish Early"));
+    expect(getAlertCall("Finish Early?")).toBeFalsy();
+    expect(mockMutate).not.toHaveBeenCalled();
+    await fireEvent.press(screen.getByText("Test challenge correct"));
+    expect(getAlertCall("Finish Early?")).toBeTruthy();
+    expect(mockMutate).not.toHaveBeenCalled();
+  });
+
+  it("keeps the timer paused during the challenge and excludes that interval from completion time", async () => {
+    await renderFocus();
+    await triggerBackHandler();
+    expect(mockPauseForChallenge).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("59:00")).toBeTruthy();
+    await fireEvent.press(screen.getByText("Test challenge correct"));
+    const leaveCall = getAlertCall("Leave Focus?") as any[];
+    await act(async () => leaveCall[2][0].onPress());
+    await waitFor(() => expect(screen.getByText("Pause")).toBeTruthy());
+    expect(screen.getByText("59:00")).toBeTruthy();
+    await pressFinishEarlyAndConfirm();
+    expect(mockMutate.mock.calls[0][0]).toMatchObject({ actual_minutes: 1 });
+  });
+
+  it("intercepts tab presses and only navigates after a question and confirmation", async () => {
+    await renderFocus();
+    const event = { target: "work-key", preventDefault: jest.fn() };
+    await act(async () => mockParentListeners.tabPress(event));
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(mockParentNavigation.navigate).not.toHaveBeenCalled();
+    await fireEvent.press(screen.getByText("Test challenge correct"));
+    const call = getAlertCall("Leave Focus?") as any[];
+    await act(async () => call[2].find((button: any) => button.text === "Leave").onPress());
+    expect(mockParentNavigation.navigate).toHaveBeenCalledWith("(work)");
+  });
+
+  it("intercepts notification-driven programmatic navigation while Focus is active", async () => {
+    await renderFocus();
+    const proceed = jest.fn();
+    let intercepted = false;
+    await act(async () => { intercepted = requestFocusExitNavigation(proceed); });
+    expect(intercepted).toBe(true);
+    expect(screen.getByText("Test challenge correct")).toBeTruthy();
+    expect(proceed).not.toHaveBeenCalled();
+    await fireEvent.press(screen.getByText("Test challenge correct"));
+    const call = getAlertCall("Leave Focus?") as any[];
+    await act(async () => call[2].find((button: any) => button.text === "Leave").onPress());
+    expect(proceed).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not let an inactive, retained Focus route intercept other-tab navigation", async () => {
+    await renderFocus();
+    mockNavigation.isFocused.mockReturnValue(false);
+    const proceed = jest.fn();
+    expect(requestFocusExitNavigation(proceed)).toBe(false);
+    expect(proceed).not.toHaveBeenCalled();
+    expect(screen.queryByText("Test challenge correct")).toBeNull();
+  });
+
+  it("coalesces repeated Back presses into one challenge and one pause", async () => {
+    await renderFocus();
+    await triggerBackHandler();
+    await triggerBackHandler();
+    expect(screen.getAllByText("Test challenge correct")).toHaveLength(1);
+    expect(mockPauseForChallenge).toHaveBeenCalledTimes(1);
+    await act(async () => { await Promise.resolve(); });
+    expect(mockFocusLifecycleMutateAsync.mock.calls.filter(([args]) => args.action === "pause")).toHaveLength(1);
+  });
+
+  it("keeps the pending challenge through Home/background and foreground without extra lifecycle requests", async () => {
+    await renderFocus();
+    await triggerBackHandler();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.getByText("Test challenge correct")).toBeTruthy();
+    expect(mockPauseForChallenge).toHaveBeenCalledTimes(1);
+
+    const pauseCount = mockFocusLifecycleMutateAsync.mock.calls.filter(([args]) => args.action === "pause").length;
+    expect(pauseCount).toBe(1);
+    expect(mockFocusLifecycleMutateAsync.mock.calls.some(([args]) => args.action === "resume")).toBe(false);
+
+    // Android Home/Recents is represented by the OS background/foreground lifecycle;
+    // it does not invoke the in-app BackHandler or close the challenge modal.
+    await act(async () => appStateListener?.("background"));
+    expect(screen.getByText("Test challenge correct")).toBeTruthy();
+    expect(getAlertCall("Leave Focus?")).toBeFalsy();
+
+    await act(async () => appStateListener?.("active"));
+    expect(screen.getByText("Test challenge correct")).toBeTruthy();
+    expect(mockFocusLifecycleMutateAsync.mock.calls.filter(([args]) => args.action === "pause")).toHaveLength(pauseCount);
+    expect(mockFocusLifecycleMutateAsync.mock.calls.some(([args]) => args.action === "resume")).toBe(false);
+    expect(mockPauseForChallenge).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses beforeRemove to gate route removals and replays only the authorized action", async () => {
+    await renderFocus();
+    const action = { type: "GO_BACK", source: "focus-route" };
+    const event = { data: { action }, preventDefault: jest.fn() };
+    await act(async () => mockNavigationListeners.beforeRemove(event));
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    await fireEvent.press(screen.getByText("Test challenge correct"));
+    const call = getAlertCall("Leave Focus?") as any[];
+    await act(async () => call[2].find((button: any) => button.text === "Leave").onPress());
+    expect(mockDispatch).toHaveBeenCalledWith(action);
+  });
+
+  it("emergency exit preserves the session and does not fabricate completion", async () => {
+    await renderFocus();
+    await triggerBackHandler();
+    await fireEvent.press(screen.getByText("Test emergency exit"));
+    const call = getAlertCall("Emergency exit?") as any[];
+    await act(async () => call[2][1].onPress());
+    expect(mockBack).toHaveBeenCalledTimes(1);
+    expect(mockFocusLifecycleMutateAsync).toHaveBeenCalledWith(expect.objectContaining({ action: "pause", session_id: "sess-1" }));
+    expect(mockMutate).not.toHaveBeenCalled();
+    expect(clearFocusSessionSpy).not.toHaveBeenCalled();
+  });
+
+  it("leave without completing attempts backend pause, preserves the local session, and never completes", async () => {
+    await renderFocus();
+    await fireEvent.press(screen.getByText("Finish Early"));
+    await fireEvent.press(screen.getByText("Test leave incomplete"));
+
+    await waitFor(() => expect(mockReplace).toHaveBeenCalledWith("/(app)/(today)"));
+    expect(mockPauseForChallenge).toHaveBeenCalledTimes(1);
+    expect(mockFocusLifecycleMutateAsync).toHaveBeenCalledWith(expect.objectContaining({ action: "pause", session_id: "sess-1" }));
+    expect(mockMutate).not.toHaveBeenCalled();
+    expect(clearFocusSessionSpy).not.toHaveBeenCalled();
+  });
+
+  it("navigates after a failed backend pause without completing or clearing recovery state", async () => {
+    mockFocusLifecycleMutateAsync.mockImplementation(async ({ action }: { action: string }) => {
+      if (action === "pause") throw new Error("offline");
+      return { state: "running" };
+    });
+    await renderFocus();
+    await fireEvent.press(screen.getByText("Finish Early"));
+    await fireEvent.press(screen.getByText("Test leave incomplete"));
+
+    await waitFor(() => expect(mockReplace).toHaveBeenCalledWith("/(app)/(today)"));
+    expect(mockFocusLifecycleMutateAsync).toHaveBeenCalledWith(expect.objectContaining({ action: "pause" }));
+    expect(mockMutate).not.toHaveBeenCalled();
+    expect(clearFocusSessionSpy).not.toHaveBeenCalled();
+  });
+
+  it("navigates after the bounded pause timeout when backend pause stalls", async () => {
+    mockFocusLifecycleMutateAsync.mockImplementation(({ action }: { action: string }) =>
+      action === "pause" ? new Promise(() => {}) : Promise.resolve({ state: "running" }),
+    );
+    await renderFocus();
+    await fireEvent.press(screen.getByText("Finish Early"));
+    await fireEvent.press(screen.getByText("Test leave incomplete"));
+    expect(mockReplace).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1_250));
+    });
+
+    expect(mockReplace).toHaveBeenCalledWith("/(app)/(today)");
+    expect(mockMutate).not.toHaveBeenCalled();
+    expect(clearFocusSessionSpy).not.toHaveBeenCalled();
   });
 });
 
@@ -386,7 +823,7 @@ describe("C2 - Completion failure is recoverable", () => {
     await waitFor(() => expect(mockMutate).toHaveBeenCalledTimes(2));
   });
 
-  it("Back/Leave from completion error is possible", async () => {
+  it("emergency exit from completion error preserves the pending session", async () => {
     await renderFocus();
     await pressFinishEarlyAndConfirm();
     await act(async () => {
@@ -394,9 +831,11 @@ describe("C2 - Completion failure is recoverable", () => {
       completeCallbacks.onError?.({ message: "Network error" });
     });
 
-    await fireEvent.press(screen.getByText("Leave without saving"));
+    await fireEvent.press(screen.getByText("Emergency exit (recover later)"));
+    const emergency = getAlertCall("Emergency exit?") as any[];
+    await act(async () => emergency[2][1].onPress());
 
-    expect(mockReplace).toHaveBeenCalledWith("/(app)");
+    expect(mockReplace).toHaveBeenCalledWith("/(app)/(today)");
     expect(mockMutate).toHaveBeenCalledTimes(1);
   });
 

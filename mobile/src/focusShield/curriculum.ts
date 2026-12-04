@@ -69,13 +69,29 @@ export function inferTopic(text: string | null | undefined, subject: ChallengeSu
     CURRICULUM.filter((entry) => entry.subject === subject && entry.board === "CBSE"),
   );
   const unique = [...new Map(candidates.map((entry) => [entry.id, entry])).values()];
+  // Recognize these specific Mathematics topics even when no reviewed
+  // curriculum items exist yet. The caller will keep them unavailable rather
+  // than substituting an adjacent topic's questions.
+  if (subject === "mathematics") {
+    const quadratic = /\bquadratic\s+equations?\b/.test(value);
+    const linear = /\blinear\b.{0,32}\bequations?\b/.test(value)
+      || /\bequations?\b.{0,32}\blinear\b/.test(value);
+    if (quadratic && linear) return null;
+    if (quadratic) return "math-quadratic-equations";
+    if (linear) return "math-linear-equations";
+  }
+
   const aliases: Record<string, string[]> = {
     "math-integers": ["integer", "integers", "negative number"], "math-fractions": ["fraction", "fractions"],
-    "math-linear-equations": ["linear equation", "equation", "algebra"], "math-ratios": ["ratio", "percentage", "percent"],
+    // Do not treat generic equations or algebra as linear equations.
+    "math-linear-equations": [], "math-ratios": ["ratio", "percentage", "percent"],
     "physics-motion": ["motion", "speed", "velocity", "distance-time"], "physics-force": ["force", "newton", "acceleration"],
     "chem-atoms": ["atom", "molecule", "chemical formula", "molar mass", "molecular mass"],
     "bio-cell": ["cell", "organelles", "mitochondria", "nucleus"],
     "english-agreement": ["subject verb", "verb agreement", "agreement"], "english-parts": ["parts of speech", "noun", "verb", "adjective", "adverb"],
   };
-  return unique.find((entry) => (aliases[entry.id] ?? []).some((alias) => value.includes(alias)))?.id ?? null;
+  const matches = unique
+    .filter((entry) => (aliases[entry.id] ?? []).some((alias) => value.includes(alias)))
+    .map((entry) => entry.id);
+  return matches.length === 1 ? matches[0] : null;
 }

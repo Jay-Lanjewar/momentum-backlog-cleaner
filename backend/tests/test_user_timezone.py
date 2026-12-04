@@ -756,11 +756,15 @@ class TestStaleSnapshotRegeneration:
             }
 
         monkeypatch.setattr(adaptive_service, "get_active_snapshot", fake_get_active)
+        async def no_user_lease(db, user_id, lock=False):
+            return None
+
+        monkeypatch.setattr(adaptive_service, "_get_focus_lease", no_user_lease)
         async def no_focus_lease(db, user_id, snapshot):
             return False
 
         monkeypatch.setattr(
-            adaptive_service, "_has_valid_focus_lease", no_focus_lease
+            adaptive_service, "_has_snapshot_protection_lease", no_focus_lease
         )
         async def fake_lock_user(db, user_id):
             return None
@@ -987,7 +991,7 @@ class TestStaleSnapshotRegeneration:
             return False
 
         monkeypatch.setattr(
-            adaptive_service, "_has_valid_focus_lease", no_focus_lease
+            adaptive_service, "_has_snapshot_protection_lease", no_focus_lease
         )
         async def fake_lock_user(db, user_id):
             return None

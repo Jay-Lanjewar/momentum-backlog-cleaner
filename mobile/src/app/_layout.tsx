@@ -31,6 +31,7 @@ import {
   registerDashboardQueryClient,
 } from "@/services/hooks";
 import { ThemeProvider, useTheme } from "@/theme/ThemeProvider";
+import { requestFocusExitNavigation } from "@/focus/focusExitNavigationGuard";
 
 setNotificationHandler();
 SplashScreen.preventAutoHideAsync();
@@ -210,7 +211,13 @@ export default function RootLayout() {
     function redirect(notification: Notifications.Notification) {
       const url = notification.request.content.data?.url;
       if (typeof url === "string") {
-        router.push(url as any);
+        let didNavigate = false;
+        const navigate = () => {
+          if (didNavigate) return;
+          didNavigate = true;
+          router.push(url as any);
+        };
+        if (!requestFocusExitNavigation(navigate)) navigate();
       }
     }
 
@@ -224,7 +231,7 @@ export default function RootLayout() {
     );
 
     return () => subscription.remove();
-  }, []);
+  }, [router]);
 
   return (
     <ThemeProvider fallback={<StartupLoadingScreen />}>

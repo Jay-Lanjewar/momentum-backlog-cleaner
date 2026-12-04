@@ -34,7 +34,10 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
+alembic_database_url = settings.ALEMBIC_DATABASE_URL or settings.DATABASE_URL
+# ConfigParser interpolation requires literal percent signs in escaped URL
+# credentials (for example ``%40``) to be doubled at assignment time.
+config.set_main_option("sqlalchemy.url", alembic_database_url.replace("%", "%%"))
 
 target_metadata = Base.metadata
 

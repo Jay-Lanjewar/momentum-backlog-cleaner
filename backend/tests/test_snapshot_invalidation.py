@@ -1,11 +1,19 @@
 import uuid
+import asyncio
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from app.services import adaptive_service
 from app.services.deterministic_planner import generate_deterministic_plan
+
+
+def _scalar(value):
+    result = MagicMock()
+    result.scalar_one_or_none.return_value = value
+    return result
 
 
 def _snapshot_for_plan(sessions):
@@ -60,8 +68,8 @@ def _snapshot_reuse_harness(
     async def fake_lock_user(db, user_id):
         return None
 
-    async def no_focus_lease(db, user_id, snapshot):
-        return False
+    async def no_user_lease(db, user_id, lock=False):
+        return None
 
     async def get_completions(db, snapshot_id):
         state["completion_lookups"].append(snapshot_id)
@@ -74,7 +82,7 @@ def _snapshot_reuse_harness(
         lambda: datetime(2026, 10, 17, 15, 30, tzinfo=timezone.utc),
     )
     monkeypatch.setattr(adaptive_service, "_lock_user", fake_lock_user)
-    monkeypatch.setattr(adaptive_service, "_has_valid_focus_lease", no_focus_lease)
+    monkeypatch.setattr(adaptive_service, "_get_focus_lease", no_user_lease)
     monkeypatch.setattr(adaptive_service, "get_active_snapshot", get_active)
     monkeypatch.setattr(adaptive_service, "supersede_snapshot", supersede)
     monkeypatch.setattr(adaptive_service, "create_snapshot", create)
@@ -171,6 +179,155 @@ async def test_non_empty_active_snapshot_is_reused_without_generating_candidate(
     assert state["generated"] == []
     assert state["superseded"] == []
     assert state["created"] == []
+
+
+def _rolling_window_fixture(monkeypatch):
+    session = {
+        "backlog_item_id": str(uuid.uuid4()),
+        "session_id": "task:s1",
+        "start_time": "18:08",
+        "end_time": "18:53",
+        "reason": "Work on task",
+        "remaining_minutes": 0,
+    }
+    day, existing, state = _snapshot_reuse_harness(
+        monkeypatch,
+        [{**session, "start_time": "18:34", "end_time": "19:19"}],
+        [session],
+    )
+    now = datetime(2026, 10, 17, 18, 19, tzinfo=timezone.utc)
+    expiry = datetime(2026, 10, 18, 0, 0, tzinfo=timezone.utc)
+    lease = SimpleNamespace(
+        user_id=uuid.uuid4(),
+        plan_snapshot_id=existing.id,
+        session_id=session["session_id"],
+        state="paused",
+        lease_expires_at=now,
+        paused_recovery_expires_at=expiry,
+    )
+    return day, existing, state, session, now, lease
+
+
+@pytest.mark.asyncio
+async def test_exact_1808_session_is_protected_from_1834_rolling_window(
+    monkeypatch,
+):
+    day, existing, state, session, now, lease = _rolling_window_fixture(monkeypatch)
+    monkeypatch.setattr(adaptive_service, "now_in_user_tz", lambda: now)
+    monkeypatch.setattr(adaptive_service, "_lease_now", lambda: now)
+    async def matching_paused_lease(db, user_id, lock=False):
+        lease.user_id = user_id
+        return lease
+
+    monkeypatch.setattr(adaptive_service, "_get_focus_lease", matching_paused_lease)
+    db = AsyncMock()
+    db.execute.return_value = _scalar(None)
+    planning_data = {
+        "prioritized_backlog": [{"id": "task"}],
+        "available_windows": [{"start": "18:34", "end": "22:00"}],
+    }
+
+    assert adaptive_service._has_upcoming_availability_violation(
+        existing, day, planning_data["available_windows"], now=now
+    ) is True
+    result = await adaptive_service.get_or_create_active_snapshot(
+        db, lease.user_id, day, planning_data
+    )
+
+    assert result is existing
+    assert state["superseded"] == []
+    assert state["created"] == []
+    assert existing.sessions == [session]
+
+
+@pytest.mark.asyncio
+async def test_repeated_dashboard_refreshes_do_not_shift_a_paused_session(
+    monkeypatch,
+):
+    day, existing, state, _session, now, lease = _rolling_window_fixture(monkeypatch)
+    monkeypatch.setattr(adaptive_service, "now_in_user_tz", lambda: now)
+    monkeypatch.setattr(adaptive_service, "_lease_now", lambda: now)
+    async def matching_paused_lease(db, user_id, lock=False):
+        lease.user_id = user_id
+        return lease
+
+    monkeypatch.setattr(adaptive_service, "_get_focus_lease", matching_paused_lease)
+    db = AsyncMock()
+    db.execute.return_value = _scalar(None)
+
+    for refreshed_start in ("18:34", "18:35", "18:36"):
+        result = await adaptive_service.get_or_create_active_snapshot(
+            db,
+            lease.user_id,
+            day,
+            {
+                "prioritized_backlog": [{"id": "task"}],
+                "available_windows": [{"start": refreshed_start, "end": "22:00"}],
+            },
+        )
+        assert result is existing
+
+    assert state["superseded"] == []
+    assert state["created"] == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_dashboard_requests_create_one_active_snapshot(monkeypatch):
+    day = date(2026, 10, 17)
+    state = {"active": None, "created": 0}
+    row_lock = asyncio.Lock()
+    lock_owner = None
+
+    async def lock_user(db, user_id):
+        nonlocal lock_owner
+        task = asyncio.current_task()
+        if lock_owner is task:
+            return
+        await row_lock.acquire()
+        lock_owner = task
+
+    def release_lock():
+        nonlocal lock_owner
+        if row_lock.locked():
+            lock_owner = None
+            row_lock.release()
+
+    async def get_active(db, user_id, plan_date):
+        if state["active"] is not None:
+            release_lock()
+        return state["active"]
+
+    async def create(db, user_id, plan_date, plan, source="deterministic"):
+        state["created"] += 1
+        state["active"] = _snapshot_for_plan(plan.get("sessions", []))
+        release_lock()
+        return state["active"]
+
+    async def no_user_lease(db, user_id, lock=False):
+        return None
+
+    monkeypatch.setattr(adaptive_service, "_lock_user", lock_user)
+    monkeypatch.setattr(adaptive_service, "get_active_snapshot", get_active)
+    monkeypatch.setattr(adaptive_service, "create_snapshot", create)
+    monkeypatch.setattr(adaptive_service, "_get_focus_lease", no_user_lease)
+    monkeypatch.setattr(
+        adaptive_service,
+        "generate_deterministic_plan",
+        lambda *args, **kwargs: {"sessions": [{"session_id": "task:s1"}]},
+    )
+
+    results = await asyncio.gather(*[
+        adaptive_service.get_or_create_active_snapshot(
+            None,
+            uuid.uuid4(),
+            day,
+            {"prioritized_backlog": [], "available_windows": []},
+        )
+        for _ in range(8)
+    ])
+
+    assert state["created"] == 1
+    assert len({result.id for result in results}) == 1
 
 
 @pytest.mark.asyncio
@@ -465,7 +622,7 @@ async def test_valid_focus_lease_protects_invalid_plan(monkeypatch):
     async def active_lease(db, user_id, snapshot):
         return True
 
-    monkeypatch.setattr(adaptive_service, "_has_valid_focus_lease", active_lease)
+    monkeypatch.setattr(adaptive_service, "_has_snapshot_protection_lease", active_lease)
     monkeypatch.setattr(
         adaptive_service,
         "now_in_user_tz",
@@ -582,6 +739,14 @@ async def test_supersede_current_day_snapshot_uses_only_current_local_day(
     monkeypatch.setattr(adaptive_service, "_lock_user", fake_lock_user)
     monkeypatch.setattr(adaptive_service, "get_active_snapshot", get_active)
     monkeypatch.setattr(adaptive_service, "supersede_snapshot", supersede)
+    async def no_snapshot_protection(db, requested_user_id, active_snapshot):
+        return False
+
+    monkeypatch.setattr(
+        adaptive_service,
+        "_has_snapshot_protection_lease",
+        no_snapshot_protection,
+    )
 
     await adaptive_service.supersede_current_day_snapshot("db", user_id)
 

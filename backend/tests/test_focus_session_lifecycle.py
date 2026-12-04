@@ -2,6 +2,7 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -43,6 +44,7 @@ def _lease(
     generation="generation-0000001",
     state="running",
     expiry=NOW + timedelta(seconds=60),
+    recovery_expiry=NOW + timedelta(hours=12),
 ):
     return SimpleNamespace(
         user_id=user_id,
@@ -51,6 +53,7 @@ def _lease(
         generation=generation,
         state=state,
         lease_expires_at=expiry,
+        paused_recovery_expires_at=recovery_expiry,
     )
 
 
@@ -68,19 +71,94 @@ def frozen_service_clock(monkeypatch):
         (_lease(expiry=NOW - timedelta(seconds=1)), _snapshot(), False),
         (_lease(user_id=OTHER_USER_ID), _snapshot(), False),
         (_lease(snapshot_id=uuid.uuid4()), _snapshot(), False),
-        (_lease(state="paused"), _snapshot(), False),
+        (_lease(state="paused"), _snapshot(), True),
+        (_lease(state="paused", recovery_expiry=NOW), _snapshot(), False),
+        (_lease(state="cancelled"), _snapshot(), False),
+        (_lease(state="completed"), _snapshot(), False),
         (_lease(session_id=f"{uuid.uuid4()}:s1"), _snapshot(), False),
     ],
 )
-async def test_only_unexpired_running_lease_for_owner_and_snapshot_protects(
+async def test_only_matching_nonterminal_running_or_retained_paused_lease_protects(
     lease, snapshot, expected
 ):
     db = AsyncMock()
-    db.execute.return_value = _scalar(lease)
+    db.execute.side_effect = [_scalar(lease), _scalar(None)]
 
-    result = await adaptive_service._has_valid_focus_lease(db, USER_ID, snapshot)
+    result = await adaptive_service._has_snapshot_protection_lease(db, USER_ID, snapshot)
 
     assert result is expected
+
+
+@pytest.mark.asyncio
+async def test_paused_retention_boundary_uses_planner_timezone_and_expires_lazily(
+    monkeypatch,
+):
+    plan_date = date(2026, 11, 1)
+    monkeypatch.setattr(
+        adaptive_service, "get_user_timezone", lambda: ZoneInfo("America/Los_Angeles")
+    )
+    expiry = adaptive_service._plan_date_end_utc(plan_date)
+    # The fall-back date is 25 hours long in Los Angeles; the boundary is
+    # midnight local time on Nov 2, represented as 08:00 UTC.
+    assert expiry == datetime(2026, 11, 2, 8, 0, tzinfo=timezone.utc)
+
+    lease = _lease(
+        state="paused",
+        expiry=NOW,
+        recovery_expiry=expiry,
+    )
+    snapshot = _snapshot()
+    db = AsyncMock()
+    db.execute.side_effect = [_scalar(lease), _scalar(None)]
+    monkeypatch.setattr(adaptive_service, "_lease_now", lambda: expiry)
+
+    protected = await adaptive_service._has_snapshot_protection_lease(
+        db, USER_ID, snapshot
+    )
+
+    assert protected is False
+    assert lease.state == "expired"
+    assert lease.lease_expires_at == NOW  # Running lease expiry is not repurposed.
+
+
+@pytest.mark.asyncio
+async def test_legacy_paused_lease_gets_plan_date_deadline_on_first_read(monkeypatch):
+    monkeypatch.setattr(
+        adaptive_service, "get_user_timezone", lambda: ZoneInfo("Asia/Kolkata")
+    )
+    lease = _lease(state="paused", recovery_expiry=None)
+    db = AsyncMock()
+    db.execute.return_value = _scalar(datetime(2026, 10, 18, tzinfo=timezone.utc))
+
+    expired = await adaptive_service._expire_paused_lease_if_due(db, lease, NOW)
+
+    assert expired is False
+    assert lease.paused_recovery_expires_at == datetime(
+        2026, 10, 18, 18, 30, tzinfo=timezone.utc
+    )
+
+
+@pytest.mark.asyncio
+async def test_recover_after_paused_retention_expiry_returns_terminal_state():
+    lease = _lease(
+        state="paused",
+        recovery_expiry=NOW - timedelta(microseconds=1),
+    )
+    snapshot = _snapshot()
+    db = AsyncMock()
+    db.execute.side_effect = [MagicMock(), _scalar(snapshot), _scalar(lease)]
+    request = FocusSessionLifecycleRequest(
+        action="recover",
+        session_id=SESSION_ID,
+        snapshot_id=SNAPSHOT_ID,
+        generation=lease.generation,
+    )
+
+    response = await adaptive_service.run_focus_session_lifecycle(db, USER_ID, request)
+
+    assert response.state == "expired"
+    assert lease.state == "expired"
+    db.flush.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -213,6 +291,81 @@ async def test_start_still_conflicts_with_valid_unexpired_lease():
 
 
 @pytest.mark.asyncio
+async def test_new_start_cannot_replace_recoverable_paused_lease_without_intent():
+    lease = _lease(state="paused")
+    snapshot = _snapshot()
+    db = AsyncMock()
+    db.execute.side_effect = [MagicMock(), _scalar(snapshot), _scalar(lease), _scalar(None)]
+    request = FocusSessionLifecycleRequest(
+        action="start",
+        session_id=SESSION_ID,
+        snapshot_id=SNAPSHOT_ID,
+        generation="replacement-generation-0001",
+    )
+
+    with pytest.raises(
+        adaptive_service.FocusSessionConflict,
+        match="explicitly confirm replacement",
+    ):
+        await adaptive_service.run_focus_session_lifecycle(db, USER_ID, request)
+
+    assert lease.state == "paused"
+    db.flush.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_explicit_new_start_retires_paused_lease_before_replacing_row():
+    lease = _lease(state="paused")
+    snapshot = _snapshot()
+    observed_retirement = []
+    db = AsyncMock()
+    db.execute.side_effect = [MagicMock(), _scalar(snapshot), _scalar(lease), _scalar(None)]
+
+    async def record_flush():
+        observed_retirement.append((lease.state, lease.generation))
+
+    db.flush.side_effect = record_flush
+    request = FocusSessionLifecycleRequest(
+        action="start",
+        session_id=SESSION_ID,
+        snapshot_id=SNAPSHOT_ID,
+        generation="replacement-generation-0002",
+        replace_paused_session=True,
+    )
+
+    response = await adaptive_service.run_focus_session_lifecycle(db, USER_ID, request)
+
+    assert observed_retirement[0] == ("cancelled", "generation-0000001")
+    assert response.state == "running"
+    assert lease.state == "running"
+    assert lease.generation == "replacement-generation-0002"
+    assert lease.paused_recovery_expires_at is None
+
+
+@pytest.mark.asyncio
+async def test_expired_paused_lease_can_be_replaced_without_recovering_it():
+    lease = _lease(
+        state="paused",
+        recovery_expiry=NOW - timedelta(seconds=1),
+    )
+    snapshot = _snapshot()
+    db = AsyncMock()
+    db.execute.side_effect = [MagicMock(), _scalar(snapshot), _scalar(lease), _scalar(None)]
+    request = FocusSessionLifecycleRequest(
+        action="start",
+        session_id=SESSION_ID,
+        snapshot_id=SNAPSHOT_ID,
+        generation="replacement-generation-0003",
+    )
+
+    response = await adaptive_service.run_focus_session_lifecycle(db, USER_ID, request)
+
+    assert response.state == "running"
+    assert lease.state == "running"
+    assert lease.generation == "replacement-generation-0003"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stale_reason", ["missing_session", "completed_session"])
 async def test_start_recovers_lease_when_session_is_missing_or_completed(
     stale_reason,
@@ -287,7 +440,9 @@ async def test_pause_resume_and_cancel_are_idempotent_state_transitions(
     lease = _lease(state=initial_state)
     snapshot = _snapshot()
     db = AsyncMock()
-    sequence = [MagicMock(), _scalar(snapshot), _scalar(lease)]
+    sequence = [MagicMock(), _scalar(lease)] if action == "cancel" else [
+        MagicMock(), _scalar(snapshot), _scalar(lease)
+    ]
     if action == "resume":
         sequence.append(_scalar(None))  # completed-session lookup
     db.execute.side_effect = sequence
@@ -305,7 +460,9 @@ async def test_pause_resume_and_cancel_are_idempotent_state_transitions(
 
     if action in {"pause", "cancel"}:
         # Repeating the same operation is harmless.
-        db.execute.side_effect = [MagicMock(), _scalar(snapshot), _scalar(lease)]
+        db.execute.side_effect = [MagicMock(), _scalar(lease)] if action == "cancel" else [
+            MagicMock(), _scalar(snapshot), _scalar(lease)
+        ]
         repeated = await adaptive_service.run_focus_session_lifecycle(
             db, USER_ID, request
         )

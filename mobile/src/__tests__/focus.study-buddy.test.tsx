@@ -1,10 +1,14 @@
 import React from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
-import { Alert, Animated, BackHandler } from "react-native";
+import { Alert, Animated, BackHandler, Text, View } from "react-native";
+
+const mockReact = React;
+const mockNativeComponents = { Text, View };
 
 const mockReplace = jest.fn();
 const mockPush = jest.fn();
 const mockBack = jest.fn();
+const mockNoopNavigation = { addListener: jest.fn(() => jest.fn()), getParent: () => null, isFocused: () => true, dispatch: jest.fn(), popToTop: jest.fn() };
 const mockComplete = jest.fn();
 const mockLifecycle = jest.fn().mockResolvedValue({ state: "running" });
 const mockStudyBuddyRequest = jest.fn();
@@ -21,10 +25,16 @@ jest.mock("expo-router", () => ({
     reason: "Work on algebra",
     snapshotId: "snapshot-1",
   }),
+  useNavigation: () => mockNoopNavigation,
   useRouter: () => ({ replace: mockReplace, push: mockPush, back: mockBack }),
 }));
 
 jest.mock("expo-keep-awake", () => ({ useKeepAwake: jest.fn() }));
+jest.mock("@/components/focus/FocusShieldChallenge", () => ({
+  FocusShieldChallenge: () => {
+    return mockReact.createElement(mockNativeComponents.View, null, mockReact.createElement(mockNativeComponents.Text, null, "Test Focus Shield exit gate"));
+  },
+}));
 jest.mock("react-native-safe-area-context", () => ({
   SafeAreaView: ({ children, ...props }: any) => require("react").createElement("SafeAreaView", props, children),
 }));
@@ -48,6 +58,7 @@ jest.mock("@/hooks/useFocusLock", () => {
       return {
         ...timer,
         pause: jest.fn(),
+        pauseForChallenge: jest.fn(),
         resume: jest.fn(),
         complete: jest.fn(),
       };
@@ -207,9 +218,10 @@ describe("Focus Study Buddy panel", () => {
     await act(async () => { handled = mockBackCallback?.(); });
     expect(handled).toBe(true);
     expect(screen.getByText("Ask Study Buddy")).toBeTruthy();
-    expect(Alert.alert).not.toHaveBeenCalledWith("Leave Focus Session?", expect.anything(), expect.anything());
+    expect(Alert.alert).not.toHaveBeenCalledWith("Leave Focus?", expect.anything(), expect.anything());
     await act(async () => { mockBackCallback?.(); });
-    expect(Alert.alert).toHaveBeenCalledWith("Leave Focus Session?", expect.any(String), expect.any(Array));
+    expect(screen.getByText("Test Focus Shield exit gate")).toBeTruthy();
+    expect(Alert.alert).not.toHaveBeenCalledWith("Leave Focus?", expect.anything(), expect.anything());
   });
 
   it("does not issue Focus lifecycle or completion calls when merely opening and closing chat", async () => {

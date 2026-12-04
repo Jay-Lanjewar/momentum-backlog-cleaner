@@ -101,6 +101,27 @@ describe("useFocusLock", () => {
     expect(hookResult.result.current.focusedElapsedMs).toBe(2 * 60 * 1000 + 30_000);
   });
 
+  it("uses the real monotonic timer to exclude a long challenge interval from completion time", async () => {
+    const hook = await renderHook(() => useFocusLock(totalMs));
+    await act(async () => {});
+
+    mockNow += 5 * 60 * 1000;
+    await act(async () => hook.result.current.pauseForChallenge());
+    expect(hook.result.current.phase).toBe("paused_by_user");
+    expect(hook.result.current.focusedElapsedMs).toBe(5 * 60 * 1000);
+
+    mockNow += 40 * 60 * 1000;
+    expect(hook.result.current.focusedElapsedMs).toBe(5 * 60 * 1000);
+
+    await act(async () => hook.result.current.resume());
+    mockNow += 2 * 60 * 1000;
+    await act(async () => hook.result.current.markCompletionPending(7));
+
+    expect(hook.result.current.phase).toBe("completion_pending");
+    expect(hook.result.current.focusedElapsedMs).toBe(7 * 60 * 1000);
+    expect(hook.result.current.completionMinutes).toBe(7);
+  });
+
   it("excludes background time from elapsed calculation", async () => {
     const hookResult = await renderHook(() => useFocusLock(totalMs));
     await act(async () => {});

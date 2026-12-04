@@ -387,7 +387,7 @@ class ActiveFocusSession(Base):
     __tablename__ = "active_focus_sessions"
     __table_args__ = (
         CheckConstraint(
-            "state IN ('running', 'paused', 'cancelled', 'completed')",
+            "state IN ('running', 'paused', 'cancelled', 'completed', 'expired')",
             name="ck_active_focus_sessions_state",
         ),
     )
@@ -408,6 +408,9 @@ class ActiveFocusSession(Base):
     state: Mapped[str] = mapped_column(String(16), nullable=False)
     lease_expires_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
+    )
+    paused_recovery_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()

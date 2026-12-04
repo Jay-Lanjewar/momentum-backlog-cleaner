@@ -153,7 +153,7 @@ export function useFocusLock(
     phaseRef.current = "complete";
     setFocusedElapsedMs(accumulatedMsRef.current);
     setPhase("complete");
-    if (identity) clearFocusSession(identity.userId, identity.sessionId);
+    if (identity) clearFocusSession(identity.userId, identity.sessionId, identity.snapshotId, identity.generation);
   }, [identity]);
 
   const reset = useCallback(() => {
@@ -164,7 +164,7 @@ export function useFocusLock(
     setFocusedElapsedMs(0);
     setPhase("entering");
     setCompletionMinutes(undefined);
-    if (identity) clearFocusSession(identity.userId, identity.sessionId);
+    if (identity) clearFocusSession(identity.userId, identity.sessionId, identity.snapshotId, identity.generation);
   }, [identity]);
 
   // Start timing only after the session identity has been resolved.

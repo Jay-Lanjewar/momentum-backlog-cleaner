@@ -11,10 +11,12 @@ import { Animated } from "react-native";
 
 const mockReplace = jest.fn();
 const mockPush = jest.fn();
+const mockNoopNavigation = { addListener: jest.fn(() => jest.fn()), getParent: () => null, isFocused: () => true, dispatch: jest.fn(), popToTop: jest.fn() };
 
 jest.mock("expo-router", () => ({
   useFocusEffect: jest.fn(),
   useLocalSearchParams: jest.fn(),
+  useNavigation: () => mockNoopNavigation,
   useRouter: () => ({
     replace: mockReplace,
     push: mockPush,

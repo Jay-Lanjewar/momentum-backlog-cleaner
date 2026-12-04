@@ -16,6 +16,9 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
 
     DATABASE_URL: str = "postgresql+asyncpg://momentum:momentum@localhost:5432/momentum"
+    # Optional Alembic-only override. Runtime application connections continue
+    # to use DATABASE_URL.
+    ALEMBIC_DATABASE_URL: str | None = None
 
     SUPABASE_URL: str | None = None
     SUPABASE_ANON_KEY: str | None = None
@@ -38,12 +41,14 @@ class Settings(BaseSettings):
     STUDY_BUDDY_MAX_OUTPUT_TOKENS: int = Field(default=1024, ge=1, le=1024)
 
     def model_post_init(self, __context):
-        if self.DATABASE_URL.startswith("postgresql://"):
-            self.DATABASE_URL = self.DATABASE_URL.replace(
-                "postgresql://",
-                "postgresql+asyncpg://",
-                1,
-            )
+        for setting_name in ("DATABASE_URL", "ALEMBIC_DATABASE_URL"):
+            url = getattr(self, setting_name)
+            if url and url.startswith("postgresql://"):
+                setattr(
+                    self,
+                    setting_name,
+                    url.replace("postgresql://", "postgresql+asyncpg://", 1),
+                )
 
 
 settings = Settings()

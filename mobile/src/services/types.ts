@@ -280,13 +280,14 @@ export interface FocusSessionLifecyclePayload {
   session_id: string;
   snapshot_id: string;
   generation: string;
+  replace_paused_session?: boolean;
 }
 
 export interface FocusSessionLifecycleResponse {
   session_id: string;
   snapshot_id: string;
   generation: string;
-  state: "running" | "paused" | "cancelled" | "completed";
+  state: "running" | "paused" | "cancelled" | "completed" | "expired";
   lease_expires_at: string;
 }
 

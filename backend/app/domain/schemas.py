@@ -239,6 +239,7 @@ class FocusSessionLifecycleRequest(BaseModel):
     session_id: str = Field(..., min_length=3, max_length=255)
     snapshot_id: uuid.UUID
     generation: str = Field(..., min_length=16, max_length=80)
+    replace_paused_session: bool = False
 
 
 class FocusSessionLifecycleResponse(BaseModel):

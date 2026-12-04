@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,7 +29,7 @@ from app.domain.schemas import (
     PlanSession,
 )
 from app.planning_pipeline.stage import SESSION_TRANSITION_MINUTES
-from app.core.timezone import now_in_user_tz, today_in_user_tz
+from app.core.timezone import get_user_timezone, now_in_user_tz, today_in_user_tz
 from app.services.activity_service import ActivityService
 from app.services.deterministic_planner import generate_deterministic_plan
 
@@ -129,7 +129,9 @@ async def supersede_current_day_snapshot(
     """Supersede only the user's active plan for their current local day."""
     await _lock_user(db, user_id)
     snapshot = await get_active_snapshot(db, user_id, today_in_user_tz())
-    if snapshot is not None:
+    if snapshot is not None and not await _has_snapshot_protection_lease(
+        db, user_id, snapshot
+    ):
         await supersede_snapshot(db, snapshot.id)
 
 
@@ -211,7 +213,7 @@ async def get_or_create_active_snapshot(
         )
         needs_refresh = stale_snapshot or transition_violation or availability_violation
         if (pending_backlog and needs_refresh) or availability_violation:
-            if await _has_valid_focus_lease(db, user_id, existing):
+            if await _has_snapshot_protection_lease(db, user_id, existing):
                 return existing
             plan = generate_deterministic_plan(
                 planning_data,
@@ -243,6 +245,10 @@ async def get_or_create_active_snapshot(
                 plan,
             )
         return existing
+
+    lease = await _get_focus_lease(db, user_id, lock=True)
+    if lease is not None and lease.state == "paused":
+        await _expire_paused_lease_if_due(db, lease, _lease_now())
 
     plan = generate_deterministic_plan(
         planning_data, daily_capacity_minutes=daily_capacity_minutes, target_date=plan_date
@@ -462,22 +468,94 @@ async def _focus_lease_is_current_and_incomplete(
     return completion_result.scalar_one_or_none() is None
 
 
-async def _has_valid_focus_lease(
+def _plan_date_end_utc(plan_date: date | datetime) -> datetime:
+    """Return the exclusive end of this plan date in the request's planner zone."""
+    if isinstance(plan_date, datetime):
+        plan_date = plan_date.date()
+    local_midnight = datetime.combine(
+        plan_date + timedelta(days=1), time.min, tzinfo=get_user_timezone()
+    )
+    return local_midnight.astimezone(timezone.utc)
+
+
+async def _expire_paused_lease_if_due(
+    db: AsyncSession, lease: ActiveFocusSession, now: datetime
+) -> bool:
+    """Lazily apply the persisted plan-date retention boundary to a paused lease.
+
+    Old paused rows have no deadline yet. Derive it once from their immutable
+    snapshot date and the planner timezone on this request, then persist it.
+    ``lease_expires_at`` remains exclusively the running-lease deadline.
+    """
+    if lease.state != "paused":
+        return lease.state == "expired"
+
+    if lease.paused_recovery_expires_at is None:
+        result = await db.execute(
+            select(PlanSnapshot.plan_date).where(
+                PlanSnapshot.id == lease.plan_snapshot_id
+            )
+        )
+        plan_date = result.scalar_one_or_none()
+        if plan_date is None:
+            lease.state = "expired"
+            return True
+        lease.paused_recovery_expires_at = _plan_date_end_utc(plan_date)
+
+    if lease.paused_recovery_expires_at <= now:
+        lease.state = "expired"
+        return True
+    return False
+
+
+async def _has_snapshot_protection_lease(
     db: AsyncSession, user_id: uuid.UUID, snapshot: PlanSnapshot
 ) -> bool:
-    lease = await _get_focus_lease(db, user_id)
+    """Whether a matching running or still-recoverable paused session pins a plan."""
+    lease = await _get_focus_lease(db, user_id, lock=True)
+    if lease is None or lease.user_id != user_id:
+        return False
+
+    now = _lease_now()
+    if lease.state == "paused":
+        await _expire_paused_lease_if_due(db, lease, now)
+
     if (
-        lease is None
-        or lease.user_id != user_id
-        or lease.state != "running"
-        or lease.plan_snapshot_id != snapshot.id
-        or lease.lease_expires_at <= _lease_now()
+        lease.plan_snapshot_id != snapshot.id
+        or not any(
+            session.get("session_id") == lease.session_id
+            for session in (snapshot.sessions or [])
+        )
     ):
         return False
-    return any(
-        session.get("session_id") == lease.session_id
-        for session in (snapshot.sessions or [])
+
+    if lease.state == "running":
+        protects_snapshot = lease.lease_expires_at > now
+    elif lease.state == "paused":
+        protects_snapshot = bool(
+            lease.paused_recovery_expires_at
+            and lease.paused_recovery_expires_at > now
+        )
+    else:
+        protects_snapshot = False
+    if not protects_snapshot:
+        return False
+
+    completion_result = await db.execute(
+        select(SessionCompletion.id)
+        .where(
+            SessionCompletion.plan_snapshot_id == snapshot.id,
+            SessionCompletion.session_id == lease.session_id,
+            SessionCompletion.status == "completed",
+        )
+        .limit(1)
     )
+    if completion_result.scalar_one_or_none() is not None:
+        lease.state = "completed"
+        lease.lease_expires_at = now
+        lease.paused_recovery_expires_at = None
+        return False
+    return True
 
 
 async def _completed_focus_recovery_response(
@@ -485,9 +563,13 @@ async def _completed_focus_recovery_response(
     user_id: uuid.UUID,
     request: FocusSessionLifecycleRequest,
     now: datetime,
+    *,
+    lease: ActiveFocusSession | None = None,
+    lease_loaded: bool = False,
 ) -> FocusSessionLifecycleResponse | None:
     """Recognize a committed completion after its plan snapshot was rotated."""
-    lease = await _get_focus_lease(db, user_id, lock=True)
+    if not lease_loaded:
+        lease = await _get_focus_lease(db, user_id, lock=True)
     if (
         lease is None
         or lease.user_id != user_id
@@ -533,6 +615,37 @@ async def run_focus_session_lifecycle(
 
     await _lock_user(db, user_id)
     now = _lease_now()
+
+    # Cancellation is an exact-identity terminal operation. It remains
+    # available for a checkpoint whose snapshot has since become inactive;
+    # it never resumes or reattaches that checkpoint to another plan.
+    if request.action == "cancel":
+        lease = await _get_focus_lease(db, user_id, lock=True)
+        if lease is not None and lease.state == "paused":
+            await _expire_paused_lease_if_due(db, lease, now)
+        lease_matches_request = bool(
+            lease is not None
+            and lease.plan_snapshot_id == request.snapshot_id
+            and lease.session_id == request.session_id
+            and lease.generation == request.generation
+        )
+        if not lease_matches_request:
+            raise FocusSessionConflict("Focus session lease is no longer current")
+        assert lease is not None
+        if lease.state == "completed":
+            raise FocusSessionConflict("Completed Focus sessions cannot be cancelled")
+        lease.state = "cancelled"
+        lease.lease_expires_at = now
+        lease.paused_recovery_expires_at = None
+        await db.flush()
+        return FocusSessionLifecycleResponse(
+            session_id=lease.session_id,
+            snapshot_id=lease.plan_snapshot_id,
+            generation=lease.generation,
+            state=lease.state,
+            lease_expires_at=lease.lease_expires_at,
+        )
+
     result = await db.execute(
         select(PlanSnapshot).where(
             PlanSnapshot.id == request.snapshot_id,
@@ -544,8 +657,26 @@ async def run_focus_session_lifecycle(
     snapshot = result.scalar_one_or_none()
     if snapshot is None:
         if request.action in {"resume", "recover"}:
+            lease = await _get_focus_lease(db, user_id, lock=True)
+            if lease is not None and lease.state == "paused":
+                await _expire_paused_lease_if_due(db, lease, now)
+            lease_matches_request = bool(
+                lease is not None
+                and lease.plan_snapshot_id == request.snapshot_id
+                and lease.session_id == request.session_id
+                and lease.generation == request.generation
+            )
+            if lease_matches_request and lease is not None and lease.state == "expired":
+                await db.flush()
+                return FocusSessionLifecycleResponse(
+                    session_id=lease.session_id,
+                    snapshot_id=lease.plan_snapshot_id,
+                    generation=lease.generation,
+                    state="expired",
+                    lease_expires_at=lease.lease_expires_at,
+                )
             completed = await _completed_focus_recovery_response(
-                db, user_id, request, now
+                db, user_id, request, now, lease=lease, lease_loaded=True
             )
             if completed is not None:
                 return completed
@@ -563,6 +694,26 @@ async def run_focus_session_lifecycle(
         raise ValueError("Session is not in the active plan")
 
     lease = await _get_focus_lease(db, user_id, lock=True)
+    if lease is not None and lease.state == "paused":
+        await _expire_paused_lease_if_due(db, lease, now)
+    lease_matches_request = bool(
+        lease is not None
+        and lease.plan_snapshot_id == request.snapshot_id
+        and lease.session_id == request.session_id
+        and lease.generation == request.generation
+    )
+    # Return a committed terminal result for an exact expired checkpoint.
+    if lease_matches_request and lease is not None and lease.state == "expired":
+        if request.action in {"recover", "resume", "heartbeat", "pause"}:
+            await db.flush()
+            return FocusSessionLifecycleResponse(
+                session_id=lease.session_id,
+                snapshot_id=lease.plan_snapshot_id,
+                generation=lease.generation,
+                state="expired",
+                lease_expires_at=lease.lease_expires_at,
+            )
+
     if request.action in {"start", "resume", "recover"}:
         completion_result = await db.execute(
             select(SessionCompletion.id).where(
@@ -618,6 +769,22 @@ async def run_focus_session_lifecycle(
             # before reusing the user's unique lease row for this start.
             lease.state = "cancelled"
             lease.lease_expires_at = now
+            lease.paused_recovery_expires_at = None
+            await db.flush()
+        if (
+            lease is not None
+            and lease.state == "paused"
+            and not same_lease
+        ):
+            if not request.replace_paused_session:
+                raise FocusSessionConflict(
+                    "A paused Focus session is still recoverable; explicitly confirm replacement"
+                )
+            # The caller must carry explicit user intent. Retire the exact old
+            # lease under the same user/lease locks before reusing its unique row.
+            lease.state = "cancelled"
+            lease.lease_expires_at = now
+            lease.paused_recovery_expires_at = None
             await db.flush()
         if lease is None:
             lease = ActiveFocusSession(
@@ -627,12 +794,13 @@ async def run_focus_session_lifecycle(
                 generation=request.generation,
                 state="running",
                 lease_expires_at=now + timedelta(seconds=FOCUS_SESSION_LEASE_SECONDS),
+                paused_recovery_expires_at=None,
             )
             db.add(lease)
         else:
             if (
                 lease.generation == request.generation
-                and lease.state in {"cancelled", "completed"}
+                and lease.state in {"cancelled", "completed", "expired"}
             ):
                 raise FocusSessionConflict("Focus session has already ended")
             lease.plan_snapshot_id = snapshot.id
@@ -642,6 +810,7 @@ async def run_focus_session_lifecycle(
             lease.lease_expires_at = now + timedelta(
                 seconds=FOCUS_SESSION_LEASE_SECONDS
             )
+            lease.paused_recovery_expires_at = None
     else:
         if request.action == "recover" and lease is None:
             # An explicit recovery can re-establish the lease for the same
@@ -654,6 +823,7 @@ async def run_focus_session_lifecycle(
                 generation=request.generation,
                 state="paused",
                 lease_expires_at=now,
+                paused_recovery_expires_at=_plan_date_end_utc(snapshot.plan_date),
             )
             db.add(lease)
         elif (
@@ -665,13 +835,17 @@ async def run_focus_session_lifecycle(
             raise FocusSessionConflict("Focus session lease is no longer current")
 
         if request.action == "recover":
-            if lease.state in {"cancelled", "completed"}:
+            if lease.state in {"cancelled", "completed", "expired"}:
                 raise FocusSessionConflict("Focus session has already ended")
             # This explicit, authenticated recovery transition never changes
             # the owner, plan session, or generation. The caller must still
             # resume separately after the student confirms recovery.
             lease.state = "paused"
             lease.lease_expires_at = now
+            if lease.paused_recovery_expires_at is None:
+                lease.paused_recovery_expires_at = _plan_date_end_utc(
+                    snapshot.plan_date
+                )
         elif request.action == "heartbeat":
             if lease.state != "running" or lease.lease_expires_at <= now:
                 raise FocusSessionConflict("Focus session lease has expired")
@@ -683,7 +857,7 @@ async def run_focus_session_lifecycle(
                 lease.state = "paused"
                 lease.lease_expires_at = now
         elif request.action == "resume":
-            if lease.state in {"cancelled", "completed"}:
+            if lease.state in {"cancelled", "completed", "expired"}:
                 raise FocusSessionConflict("Focus session has already ended")
             if lease.state == "running" and lease.lease_expires_at <= now:
                 raise FocusSessionConflict("Focus session lease has expired")
@@ -691,9 +865,10 @@ async def run_focus_session_lifecycle(
             lease.lease_expires_at = now + timedelta(
                 seconds=FOCUS_SESSION_LEASE_SECONDS
             )
+            lease.paused_recovery_expires_at = None
         elif request.action == "cancel":
-            lease.state = "cancelled"
-            lease.lease_expires_at = now
+            # Handled above so it can cancel an exact old-snapshot lease.
+            raise AssertionError("cancel action should have returned above")
 
     await db.flush()
     return FocusSessionLifecycleResponse(
@@ -914,6 +1089,7 @@ async def run_adaptive_completion(
     ):
         lease.state = "completed"
         lease.lease_expires_at = _lease_now()
+        lease.paused_recovery_expires_at = None
         await db.flush()
 
     # 6. Build completions list for rescheduler

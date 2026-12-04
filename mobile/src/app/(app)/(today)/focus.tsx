@@ -10,10 +10,11 @@ import {
   BackHandler,
   Animated,
   AppState,
+  useWindowDimensions,
   type AppStateStatus,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useLocalSearchParams, useNavigation, useRouter } from "expo-router";
 import { useKeepAwake } from "expo-keep-awake";
 import Svg, { Circle } from "react-native-svg";
 import * as Haptics from "expo-haptics";
@@ -53,7 +54,8 @@ import { StudyBuddyPanel } from "@/components/focus/StudyBuddyPanel";
 import { FocusShieldChallenge } from "@/components/focus/FocusShieldChallenge";
 import { useTheme } from "@/theme/ThemeProvider";
 import { useAuthStore } from "@/store/useAuthStore";
-import { clearFocusSession, loadFocusSession } from "@/focus/focusSessionPersistence";
+import { clearFocusSession, getFocusSessionStorageKeyVersion, inspectFocusSessions, type DurableFocusSession } from "@/focus/focusSessionPersistence";
+import { registerFocusExitNavigationGuard } from "@/focus/focusExitNavigationGuard";
 
 function parseDurationMs(start: string | undefined, end: string | undefined): number {
   if (!start || !end) return 0;
@@ -81,9 +83,15 @@ function createFocusGeneration(): string {
   return `${Date.now().toString(36)}-${random()}-${random()}`.slice(0, 64);
 }
 
+function checkpointIdentityKey(record: DurableFocusSession): string {
+  return `${record.userId}:${record.sessionId}:${record.snapshotId}:${record.generation}`;
+}
+
 export default function FocusModeScreen() {
   const { colors } = useTheme();
+  const { height: windowHeight } = useWindowDimensions();
   const router = useRouter();
+  const navigation = useNavigation<any>();
   const params = useLocalSearchParams<{
     sessionId: string;
     backlogItemId: string;
@@ -143,19 +151,42 @@ export default function FocusModeScreen() {
     (!snapshotId && !dashboardLoading);
 
   const totalDurationMs = parseDurationMs(startTime, endTime);
+  const [checkpointRevision, setCheckpointRevision] = useState(0);
+  const [discardingCheckpointKey, setDiscardingCheckpointKey] = useState<string | null>(null);
+  const [checkpointDiscardErrors, setCheckpointDiscardErrors] = useState<Record<string, string>>({});
+  const discardingCheckpointRef = useRef(false);
   const identityReady = Boolean(
     sessionId && snapshotId && startTime && endTime && reason,
   );
-  const recoveredFocusSession = useMemo(
+  const checkpointInspection = useMemo(
     () => identityReady && authUserId
-      ? loadFocusSession(authUserId, sessionId, snapshotId, totalDurationMs)
-      : null,
-    [authUserId, identityReady, sessionId, snapshotId, totalDurationMs],
+      ? inspectFocusSessions(authUserId)
+      : { ok: true, records: [] as DurableFocusSession[] },
+    [authUserId, checkpointRevision, identityReady, sessionId],
   );
-  const generation = useMemo(
-    () => recoveredFocusSession?.generation ?? createFocusGeneration(),
-    [recoveredFocusSession?.generation],
+  const matchingCheckpoints = useMemo(
+    () => checkpointInspection.records.filter((record) =>
+      record.sessionId === sessionId && record.snapshotId === snapshotId && record.totalDurationMs === totalDurationMs),
+    [checkpointInspection.records, snapshotId, totalDurationMs],
   );
+  const [entryChoice, setEntryChoice] = useState<{
+    generation: string;
+    record: DurableFocusSession | null;
+    replacePausedSession?: boolean;
+  } | null>(null);
+  const [diagnosticsExpanded, setDiagnosticsExpanded] = useState(false);
+  const checkpointsPresent = checkpointInspection.records.length > 0;
+  const [explicitStartRequired, setExplicitStartRequired] = useState(checkpointsPresent);
+  const entryNeedsDecision = identityReady && Boolean(authUserId) && checkpointInspection.ok
+    && (checkpointsPresent || explicitStartRequired) && !entryChoice;
+  useEffect(() => {
+    if (checkpointsPresent && !entryChoice) setExplicitStartRequired(true);
+    if (identityReady && authUserId && checkpointInspection.ok && !checkpointsPresent && !entryChoice) {
+      if (!explicitStartRequired) setEntryChoice({ generation: createFocusGeneration(), record: null });
+    }
+  }, [authUserId, checkpointInspection.ok, checkpointsPresent, entryChoice, explicitStartRequired, identityReady]);
+  const recoveredFocusSession = entryChoice?.record ?? null;
+  const generation = entryChoice?.generation ?? "";
   const durableFocusRecovery = useMemo(() => identityReady && authUserId
     ? {
       identity: { userId: authUserId, sessionId, snapshotId, generation },
@@ -164,7 +195,7 @@ export default function FocusModeScreen() {
     : undefined,
   [authUserId, generation, identityReady, recoveredFocusSession, sessionId, snapshotId]);
   const { phase, focusedElapsedMs, remainingMs, pause, pauseForChallenge, resume, markCompletionPending, complete, recovered, persistenceError: focusPersistenceError, completionMinutes } =
-    useFocusLock(totalDurationMs, identityReady, durableFocusRecovery);
+    useFocusLock(totalDurationMs, identityReady && Boolean(authUserId) && Boolean(entryChoice), durableFocusRecovery);
 
   const completeSession = useCompleteSession();
   const studyBuddy = useStudyBuddyChat();
@@ -178,6 +209,14 @@ export default function FocusModeScreen() {
   const completionSavedRef = useRef(false);
   const [leaseReady, setLeaseReady] = useState(false);
   const [focusLeaseError, setFocusLeaseError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!recoveredFocusSession) return;
+    leaseStartedRef.current = true;
+    leaseAcceptedRef.current = false;
+    recoveredLeaseValidatedRef.current = false;
+    recoveryRequiredRef.current = true;
+    setLeaseReady(false);
+  }, [recoveredFocusSession]);
   const [appState, setAppState] = useState<AppStateStatus | null>(AppState.currentState);
   const [adaptiveResult, setAdaptiveResult] =
     useState<AdaptivePlanResponse | null>(null);
@@ -186,6 +225,21 @@ export default function FocusModeScreen() {
   const [studyBuddyOpen, setStudyBuddyOpen] = useState(false);
   const [focusShieldOpen, setFocusShieldOpen] = useState(false);
   const focusShieldPausedSession = useRef(false);
+  const exitIntentRef = useRef<{ kind: "navigation" | "finish"; proceed?: () => void } | null>(null);
+  const allowNextRemovalRef = useRef(false);
+  const gateBusyRef = useRef(false);
+  const exitConfirmationOpenRef = useRef(false);
+  const emergencyConfirmationOpenRef = useRef(false);
+  const incompleteExitInProgressRef = useRef(false);
+
+  function runAuthorizedNavigation(action: () => void) {
+    allowNextRemovalRef.current = true;
+    try {
+      action();
+    } finally {
+      setTimeout(() => { allowNextRemovalRef.current = false; }, 0);
+    }
+  }
   const [studyBuddyMessages, setStudyBuddyMessages] = useState<StudyBuddyMessage[]>([]);
   const [studyBuddyDraft, setStudyBuddyDraft] = useState("");
   const [studyBuddyError, setStudyBuddyError] = useState<string | null>(null);
@@ -201,13 +255,54 @@ export default function FocusModeScreen() {
           session_id: sessionId,
           snapshot_id: snapshotId,
           generation,
+          replace_paused_session: action === "start" && Boolean(entryChoice?.replacePausedSession),
         }),
       );
       lifecycleQueueRef.current = operation.catch(() => undefined);
       return operation;
     },
-    [generation, mutateFocusLifecycle, sessionId, snapshotId],
+    [entryChoice?.replacePausedSession, generation, mutateFocusLifecycle, sessionId, snapshotId],
   );
+
+  const discardCheckpoint = useCallback(async (record: DurableFocusSession) => {
+    const key = checkpointIdentityKey(record);
+    if (discardingCheckpointRef.current) return;
+    discardingCheckpointRef.current = true;
+    setDiscardingCheckpointKey(key);
+    setCheckpointDiscardErrors((current) => ({ ...current, [key]: "" }));
+    try {
+      const result = await mutateFocusLifecycle({
+        action: "cancel",
+        session_id: record.sessionId,
+        snapshot_id: record.snapshotId,
+        generation: record.generation,
+      });
+      if (result.state !== "cancelled") {
+        throw new Error("The backend did not confirm session cancellation.");
+      }
+    } catch {
+      setCheckpointDiscardErrors((current) => ({
+        ...current,
+        [key]: "Couldn't cancel this Focus session. Your checkpoint is still saved. Check your connection and try again.",
+      }));
+      discardingCheckpointRef.current = false;
+      setDiscardingCheckpointKey(null);
+      return;
+    }
+
+    try {
+      clearFocusSession(record.userId, record.sessionId, record.snapshotId, record.generation);
+      setCheckpointRevision((revision) => revision + 1);
+    } catch {
+      setCheckpointDiscardErrors((current) => ({
+        ...current,
+        [key]: "The backend session was cancelled, but this checkpoint could not be removed from this device. Try again.",
+      }));
+    } finally {
+      discardingCheckpointRef.current = false;
+      setDiscardingCheckpointKey(null);
+    }
+  }, [mutateFocusLifecycle]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener(
@@ -218,7 +313,7 @@ export default function FocusModeScreen() {
   }, []);
 
   useEffect(() => {
-    if (!identityReady || isMissingSession || focusLeaseError || adaptiveResult) {
+    if (!identityReady || !entryChoice || isMissingSession || focusLeaseError || adaptiveResult) {
       return;
     }
     if (phase === "focusing") {
@@ -249,11 +344,13 @@ export default function FocusModeScreen() {
     }
     if (
       leaseStartedRef.current &&
+      leaseAcceptedRef.current &&
       recoveredLeaseValidatedRef.current &&
       (phase === "paused_by_user" ||
         phase === "paused_lost_focus" ||
         phase === "focus_returned")
     ) {
+      leaseAcceptedRef.current = false;
       setLeaseReady(false);
       void sendLifecycle("pause").catch(() => {
         // The lease expires server-side even if the app is backgrounded offline.
@@ -263,6 +360,7 @@ export default function FocusModeScreen() {
     adaptiveResult,
     focusLeaseError,
     identityReady,
+    entryChoice,
     isMissingSession,
     leaseReady,
     pause,
@@ -305,10 +403,169 @@ export default function FocusModeScreen() {
     };
   }, [appState, focusLeaseError, leaseReady, pause, phase, sendLifecycle]);
 
-  const cancelAndLeave = useCallback(() => {
-    if (phase === "focusing") pause();
-    router.back();
-  }, [pause, phase, router]);
+  function resumeAfterCancelledExit() {
+    const shouldResume = focusShieldPausedSession.current;
+    focusShieldPausedSession.current = false;
+    exitIntentRef.current = null;
+    setFocusShieldOpen(false);
+    gateBusyRef.current = false;
+    if (shouldResume && identityReady && !focusLeaseError && !completionSavedRef.current) {
+      void handleResume();
+    }
+  }
+
+  const openExitGate = useCallback((kind: "navigation" | "finish", proceed?: () => void) => {
+    if (gateBusyRef.current || completionSavedRef.current || phase === "complete" || !identityReady) return;
+    gateBusyRef.current = true;
+    focusShieldPausedSession.current = phase === "focusing";
+    if (focusShieldPausedSession.current) pauseForChallenge();
+    exitIntentRef.current = { kind, proceed };
+    setStudyBuddyOpen(false);
+    setFocusShieldOpen(true);
+  }, [identityReady, pauseForChallenge, phase]);
+
+  const askEmergencyExit = useCallback(() => {
+    if (emergencyConfirmationOpenRef.current) return;
+    emergencyConfirmationOpenRef.current = true;
+    Alert.alert(
+      "Emergency exit?",
+      "This emergency route leaves the session incomplete and preserves its saved Focus time for recovery. It does not complete or cancel the session.",
+      [
+        { text: "Stay in Focus", style: "cancel", onPress: () => { emergencyConfirmationOpenRef.current = false; } },
+        {
+          text: "Leave without finishing",
+          style: "destructive",
+          onPress: () => {
+            emergencyConfirmationOpenRef.current = false;
+            const intent = exitIntentRef.current;
+            const proceed = intent?.kind === "navigation" ? intent.proceed : undefined;
+            exitIntentRef.current = null;
+            void sendLifecycle("pause").catch(() => undefined);
+            setFocusShieldOpen(false);
+            gateBusyRef.current = false;
+            focusShieldPausedSession.current = false;
+            if (proceed) {
+              runAuthorizedNavigation(proceed);
+            } else {
+              runAuthorizedNavigation(() => router.replace("/(app)/(today)"));
+            }
+          },
+        },
+      ],
+      { cancelable: true, onDismiss: () => { emergencyConfirmationOpenRef.current = false; } },
+    );
+  }, [router, sendLifecycle]);
+
+  const leaveFocusWithoutCompleting = useCallback(() => {
+    if (incompleteExitInProgressRef.current) return;
+    incompleteExitInProgressRef.current = true;
+    const intent = exitIntentRef.current;
+    exitIntentRef.current = null;
+    setFocusShieldOpen(false);
+    gateBusyRef.current = false;
+    focusShieldPausedSession.current = false;
+
+    // openExitGate has already paused and checkpointed the local timer. Send an
+    // idempotent backend pause as well, but never make navigation depend on it.
+    const pauseAttempt = Promise.resolve()
+      .then(() => sendLifecycle("pause"))
+      .then(() => undefined, () => undefined);
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const boundedPause = Promise.race([
+      pauseAttempt,
+      new Promise<void>((resolve) => { timeout = setTimeout(resolve, 1_200); }),
+    ]);
+
+    void boundedPause.finally(() => {
+      if (timeout) clearTimeout(timeout);
+      const proceed = intent?.kind === "navigation" ? intent.proceed : undefined;
+      if (proceed) {
+        runAuthorizedNavigation(proceed);
+      } else {
+        runAuthorizedNavigation(() => router.replace("/(app)/(today)"));
+      }
+    });
+  }, [router, sendLifecycle]);
+
+  function confirmAuthorizedExit() {
+    const intent = exitIntentRef.current;
+    if (!intent || exitConfirmationOpenRef.current) return;
+    exitConfirmationOpenRef.current = true;
+
+    const cancelConfirmation = () => {
+      exitConfirmationOpenRef.current = false;
+      resumeAfterCancelledExit();
+    };
+    Alert.alert(
+      intent.kind === "finish" ? "Finish Early?" : "Leave Focus?",
+      intent.kind === "finish"
+        ? "Your focused time will be recorded."
+        : "Your focused time is saved. You can return to this session later.",
+      [
+        { text: "Stay in Focus", style: "cancel", onPress: cancelConfirmation },
+        {
+          text: intent.kind === "finish" ? "Finish" : "Leave",
+          style: intent.kind === "finish" ? "default" : "destructive",
+          onPress: () => {
+            exitConfirmationOpenRef.current = false;
+            const approved = exitIntentRef.current;
+            exitIntentRef.current = null;
+            setFocusShieldOpen(false);
+            gateBusyRef.current = false;
+            focusShieldPausedSession.current = false;
+            if (approved?.kind === "finish") {
+              handleComplete();
+            } else {
+              approved?.proceed?.();
+            }
+          },
+        },
+      ],
+      { cancelable: true, onDismiss: cancelConfirmation },
+    );
+  }
+
+  useEffect(() => {
+    const unsubscribe = navigation.addListener("beforeRemove", (event: { data: { action: unknown }; preventDefault: () => void }) => {
+      if (navigation.isFocused?.() === false) return;
+      if (allowNextRemovalRef.current) {
+        allowNextRemovalRef.current = false;
+        return;
+      }
+      if (!identityReady || completionSavedRef.current || phase === "complete") return;
+      event.preventDefault();
+      const action = event.data.action;
+      openExitGate("navigation", () => {
+        runAuthorizedNavigation(() => navigation.dispatch(action));
+      });
+    });
+    return unsubscribe;
+  }, [identityReady, navigation, openExitGate, phase]);
+
+  useEffect(() => {
+    const parent = navigation.getParent?.();
+    if (!parent) return;
+    const unsubscribe = parent.addListener("tabPress", (event: { target?: string; preventDefault: () => void }) => {
+      if (navigation.isFocused?.() === false) return;
+      if (!identityReady || completionSavedRef.current || phase === "complete") return;
+      const targetRoute = parent.getState().routes.find((route: { key: string }) => route.key === event.target);
+      if (!targetRoute) return;
+      event.preventDefault();
+      openExitGate("navigation", () => {
+        runAuthorizedNavigation(() => {
+          if (targetRoute.name === "(today)") navigation.popToTop();
+          else parent.navigate(targetRoute.name);
+        });
+      });
+    });
+    return unsubscribe;
+  }, [identityReady, navigation, openExitGate, phase]);
+
+  useEffect(() => registerFocusExitNavigationGuard((proceed) => {
+    if (!identityReady || completionSavedRef.current || phase === "complete" || navigation.isFocused?.() === false) return false;
+    openExitGate("navigation", () => runAuthorizedNavigation(proceed));
+    return true;
+  }), [identityReady, navigation, openExitGate, phase]);
 
   const sendStudyBuddyQuestion = useCallback(async () => {
     const question = studyBuddyDraft.trim();
@@ -446,46 +703,34 @@ export default function FocusModeScreen() {
     leaseReady,
   ]);
 
-  // Android back button handling
+  // Android Back follows the same exit-gate path as stack and tab navigation.
   useEffect(() => {
     const handler = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (navigation.isFocused?.() === false) return false;
+      if (focusShieldOpen) return true;
       if (studyBuddyOpen) {
         setStudyBuddyOpen(false);
         return true;
       }
-      if (phase === "focusing" || phase === "paused_by_user" || phase === "paused_lost_focus" || phase === "focus_returned" || phase === "recovery_pending" || phase === "completion_pending") {
-        Alert.alert(
-          "Leave Focus Session?",
-          "Your focused time is saved on this device. You can return to this session later to recover or finish syncing it.",
-          [
-            { text: "Stay", style: "cancel" },
-            {
-              text: "Leave",
-              style: "destructive",
-              onPress: () => void cancelAndLeave(),
-            },
-          ],
-        );
+      if (phase !== "complete" && identityReady) {
+        openExitGate("navigation", () => runAuthorizedNavigation(() => router.back()));
         return true;
       }
       return false;
     });
     return () => handler.remove();
-  }, [cancelAndLeave, phase, studyBuddyOpen]);
+  }, [focusShieldOpen, identityReady, navigation, openExitGate, phase, router, studyBuddyOpen]);
 
   const handleFinishEarly = useCallback(() => {
-    Alert.alert("Finish Early?", "Your focused time will be recorded.", [
-      { text: "Cancel", style: "cancel" },
-      { text: "Finish", onPress: handleComplete },
-    ]);
-  }, [handleComplete]);
+    openExitGate("finish");
+  }, [openExitGate]);
 
   const handlePause = useCallback(() => {
     Haptics.selectionAsync();
     pause();
   }, [pause]);
 
-  const handleResume = useCallback(async () => {
+  async function handleResume() {
     Haptics.selectionAsync();
     try {
       const state = await ensureLeaseRunning();
@@ -503,20 +748,11 @@ export default function FocusModeScreen() {
       recoveryRequiredRef.current = true;
       setFocusLeaseError(error instanceof Error ? error.message : "This session is no longer available.");
     }
-  }, [completionMinutes, ensureLeaseRunning, focusedElapsedMs, handleComplete, markCompletionPending, resume, totalDurationMs]);
+  }
 
   const handleBackToMission = useCallback(() => {
     router.replace("/(app)");
   }, [router]);
-
-  const discardAndBackToMission = useCallback(() => {
-    clearFocusSession(authUserId, sessionId);
-    if (leaseStartedRef.current && !completionSavedRef.current) {
-      leaseAcceptedRef.current = false;
-      void sendLifecycle("cancel").catch(() => undefined);
-    }
-    router.replace("/(app)");
-  }, [authUserId, router, sendLifecycle, sessionId]);
 
   // ─── Derived adaptive values (declared before any early returns) ───
   const changedSessionIds = useMemo(
@@ -555,14 +791,72 @@ export default function FocusModeScreen() {
     }).start();
   }, [progress]);
 
-  const RING_RADIUS = 90;
+  const RING_SIZE = Math.min(200, Math.max(156, windowHeight * 0.25));
+  const RING_RADIUS = RING_SIZE / 2 - 10;
   const RING_STROKE = 7;
-  const RING_SIZE = 200;
   const circumference = 2 * Math.PI * RING_RADIUS;
   const strokeDashoffset = animatedProgress.interpolate({
     inputRange: [0, 1],
     outputRange: [circumference, 0],
   });
+
+  const renderCheckpointDiagnostics = (record: DurableFocusSession) => {
+    if (!__DEV__) return null;
+    const sessionIdMatches = record.sessionId === sessionId;
+    const snapshotIdMatches = record.snapshotId === snapshotId;
+    const durationMatches = record.totalDurationMs === totalDurationMs;
+    const mismatchReasons = [
+      ...(!sessionIdMatches ? ["sessionId differs"] : []),
+      ...(!snapshotIdMatches ? ["snapshotId differs"] : []),
+      ...(!durationMatches ? ["duration differs"] : []),
+    ];
+    const blockedReason = mismatchReasons.length > 0
+      ? `Blocked because ${mismatchReasons.join(", ")}.`
+      : "Local identity matches. Backend recovery has not been checked; it is checked only after you explicitly choose recovery.";
+    let diagnosticLineIndex = 0;
+    const diagnosticLine = (label: string, value: string) => (
+      <Text key={`${label}-${diagnosticLineIndex++}`} style={[styles.errorHint, { color: colors.mutedText }]}>{label}: {value}</Text>
+    );
+
+    return (
+      <View key={`${record.userId}:${record.sessionId}:${record.snapshotId}:${record.generation}`} testID="focus-recovery-identity-diagnostics" style={[styles.card, { width: "100%", borderWidth: 1, borderColor: colors.border }]}>
+        <TouchableOpacity
+          accessibilityRole="button"
+          accessibilityState={{ expanded: diagnosticsExpanded }}
+          testID="focus-recovery-identity-diagnostics-toggle"
+          onPress={() => setDiagnosticsExpanded((expanded) => !expanded)}
+          style={styles.diagnosticsToggle}
+        >
+          <Text style={[styles.statusText, { color: colors.primaryText, fontWeight: "700" }]}>Developer recovery identity diagnostics</Text>
+          <Text style={[styles.errorHint, { color: colors.mutedText }]}>{diagnosticsExpanded ? "Hide details" : "Show details"}</Text>
+        </TouchableOpacity>
+        {diagnosticsExpanded && (
+          <View testID="focus-recovery-identity-diagnostics-details" style={styles.diagnosticsDetails}>
+            <Text style={[styles.statusFocused, { color: colors.mutedText }]}>Saved checkpoint</Text>
+            {diagnosticLine("sessionId", record.sessionId)}
+            {diagnosticLine("snapshotId", record.snapshotId)}
+            {diagnosticLine("generation", record.generation)}
+            {diagnosticLine("duration", `${record.totalDurationMs} ms`)}
+            {diagnosticLine("state", record.state)}
+            {diagnosticLine("accumulatedMs", String(record.accumulatedMs))}
+            <Text style={[styles.statusFocused, { color: colors.mutedText, marginTop: 8 }]}>Current planned session</Text>
+            {diagnosticLine("sessionId", sessionId || "unavailable")}
+            {diagnosticLine("snapshotId", snapshotId || "unavailable")}
+            {diagnosticLine("generation", entryChoice?.generation ?? "not created yet")}
+            {diagnosticLine("duration", `${totalDurationMs} ms`)}
+            <Text style={[styles.statusFocused, { color: colors.mutedText, marginTop: 8 }]}>Individual comparisons</Text>
+            {diagnosticLine("sessionId matches", String(sessionIdMatches))}
+            {diagnosticLine("snapshotId matches", String(snapshotIdMatches))}
+            {diagnosticLine("duration matches", String(durationMatches))}
+            {diagnosticLine("overall recovery eligibility", mismatchReasons.length ? "blocked by local identity mismatch" : "local identity eligible; backend unverified")}
+            {diagnosticLine("storage key version", getFocusSessionStorageKeyVersion(record))}
+            {diagnosticLine("multiple unfinished checkpoints", String(checkpointInspection.records.length > 1))}
+            {diagnosticLine("exact blocked reason", blockedReason)}
+          </View>
+        )}
+      </View>
+    );
+  };
 
   // ─── Session not found (notification deep link) ───
   if (!identityReady && dashboardLoading) {
@@ -589,6 +883,124 @@ export default function FocusModeScreen() {
             <Text style={[styles.primaryButtonText, { color: colors.accentForeground }]}>Back to Today</Text>
           </TouchableOpacity>
         </View>
+      </SafeAreaView>
+    );
+  }
+
+  if (identityReady && authUserId && !checkpointInspection.ok) {
+    return (
+      <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+        <View style={styles.center}>
+          <Text style={[styles.errorTitle, { color: colors.primaryText }]}>Saved Focus sessions could not be checked</Text>
+          <Text style={[styles.errorBody, { color: colors.mutedText }]}>To protect unfinished progress, this session will not start until local recovery storage is available. Return to Today and try again.</Text>
+          <TouchableOpacity style={[styles.primaryButton, { backgroundColor: colors.accent }]} onPress={() => router.replace("/(app)")}>
+            <Text style={[styles.primaryButtonText, { color: colors.accentForeground }]}>Return to Today</Text>
+          </TouchableOpacity>
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  if (entryNeedsDecision) {
+    const matching = matchingCheckpoints;
+    return (
+      <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+        <ScrollView
+          testID="focus-recovery-scroll"
+          style={styles.recoveryScroll}
+          contentContainerStyle={styles.recoveryScrollContent}
+          nestedScrollEnabled
+          keyboardShouldPersistTaps="handled"
+        >
+          <Text style={[styles.errorTitle, { color: colors.primaryText }]}>
+            {checkpointsPresent ? "An unfinished Focus session was found" : "Start a new Focus session?"}
+          </Text>
+          <Text style={[styles.errorBody, { color: colors.mutedText }]}>
+            {checkpointsPresent
+              ? "Choose what to do before starting. Saved checkpoints are kept separately. Recovering requires the backend to confirm that this exact session is still available."
+              : "The saved checkpoint was discarded locally. Confirm to start a new session; this does not complete the earlier backend session."}
+          </Text>
+          {matching.map((record) => (
+            <View key={`${record.snapshotId}:${record.generation}`} style={[styles.card, { width: "100%" }]}>
+              <Text style={[styles.statusText, { color: colors.primaryText }]}>This plan snapshot matches the saved session.</Text>
+              <Text style={[styles.statusFocused, { color: colors.mutedText }]}>{formatCountdown(record.accumulatedMs)} saved · {record.state.replaceAll("_", " ")}</Text>
+              <TouchableOpacity
+                style={[styles.primaryButton, { backgroundColor: colors.accent, marginTop: 12 }]}
+                onPress={() => setEntryChoice({ generation: record.generation, record })}
+              >
+                <Text style={[styles.primaryButtonText, { color: colors.accentForeground }]}>Review and recover this session</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.errorLeaveButton}
+                disabled={discardingCheckpointKey === checkpointIdentityKey(record)}
+                onPress={() => Alert.alert(
+                  "Discard saved progress?",
+                  "MOMENTUM will cancel this exact backend Focus session before removing its local checkpoint. If cancellation fails, the checkpoint will stay saved.",
+                  [
+                    { text: "Keep checkpoint", style: "cancel" },
+                    { text: "Cancel session and discard", style: "destructive", onPress: () => { void discardCheckpoint(record); } },
+                  ],
+                )}
+              >
+                <Text style={[styles.errorLeaveText, { color: colors.mutedText }]}>
+                  {discardingCheckpointKey === checkpointIdentityKey(record) ? "Cancelling session…" : "Discard this checkpoint…"}
+                </Text>
+              </TouchableOpacity>
+              {checkpointDiscardErrors[checkpointIdentityKey(record)] ? (
+                <Text accessibilityRole="alert" style={[styles.errorHint, { color: colors.warning }]}>
+                  {checkpointDiscardErrors[checkpointIdentityKey(record)]}
+                </Text>
+              ) : null}
+            </View>
+          ))}
+          {checkpointInspection.records.some((record) => !matching.includes(record)) && (
+            <Text style={[styles.errorHint, { color: colors.warning }]}>
+              A saved checkpoint belongs to another session or plan snapshot. It will not be resumed for this session.
+            </Text>
+          )}
+          {checkpointInspection.records.filter((record) => !matching.includes(record)).map((record) => (
+            <View key={`old:${record.snapshotId}:${record.generation}`} style={{ width: "100%" }}>
+              <TouchableOpacity
+                style={styles.errorLeaveButton}
+                disabled={discardingCheckpointKey === checkpointIdentityKey(record)}
+                onPress={() => Alert.alert(
+                  "Discard older checkpoint?",
+                  "MOMENTUM will cancel this exact backend Focus session before removing its local checkpoint. If cancellation fails, the checkpoint will stay saved.",
+                  [
+                    { text: "Keep checkpoint", style: "cancel" },
+                    { text: "Cancel session and discard", style: "destructive", onPress: () => { void discardCheckpoint(record); } },
+                  ],
+                )}
+              >
+                <Text style={[styles.errorLeaveText, { color: colors.mutedText }]}>Discard older local checkpoint…</Text>
+              </TouchableOpacity>
+              {checkpointDiscardErrors[checkpointIdentityKey(record)] ? (
+                <Text accessibilityRole="alert" style={[styles.errorHint, { color: colors.warning }]}>
+                  {checkpointDiscardErrors[checkpointIdentityKey(record)]}
+                </Text>
+              ) : null}
+            </View>
+          ))}
+          <TouchableOpacity
+            style={[styles.primaryButton, { backgroundColor: colors.pressed, marginTop: 8 }]}
+            onPress={() => setEntryChoice({
+              generation: createFocusGeneration(),
+              record: null,
+              replacePausedSession: checkpointsPresent,
+            })}
+          >
+            <Text style={[styles.primaryButtonText, { color: colors.primaryText }]}>
+              {checkpointsPresent ? "Start a separate new session" : "Start new Focus session"}
+            </Text>
+          </TouchableOpacity>
+          <Text style={[styles.errorHint, { color: colors.mutedText }]}>
+            Starting a new generation may replace the server&apos;s single active-session record. The saved local checkpoint will remain available, but backend recovery may no longer be possible.
+          </Text>
+          <TouchableOpacity style={styles.errorLeaveButton} onPress={() => router.replace("/(app)")}>
+            <Text style={[styles.errorLeaveText, { color: colors.mutedText }]}>Return to Today</Text>
+          </TouchableOpacity>
+          {checkpointInspection.records.map((record) => renderCheckpointDiagnostics(record))}
+        </ScrollView>
       </SafeAreaView>
     );
   }
@@ -638,10 +1050,10 @@ export default function FocusModeScreen() {
           </TouchableOpacity>
           <TouchableOpacity
             style={styles.errorLeaveButton}
-            onPress={discardAndBackToMission}
+            onPress={askEmergencyExit}
             activeOpacity={0.8}
           >
-            <Text style={[styles.errorLeaveText, { color: colors.mutedText }]}>Leave without saving</Text>
+            <Text style={[styles.errorLeaveText, { color: colors.mutedText }]}>Emergency exit (recover later)</Text>
           </TouchableOpacity>
         </View>
       </SafeAreaView>
@@ -875,9 +1287,9 @@ export default function FocusModeScreen() {
 
   // ─── Focus timer screen ───
   return (
-    <View style={[styles.container, { backgroundColor: colors.background }]}>
+    <ScrollView style={[styles.container, { backgroundColor: colors.background }]} contentContainerStyle={styles.focusContent}>
       {/* Session info — fixed at top */}
-      <View style={styles.sessionInfo}>
+      <View style={[styles.sessionInfo, { paddingTop: Math.max(18, Math.min(34, windowHeight * 0.04)) }]}>
         <Text style={[styles.sessionReason, { color: colors.primaryText }]} numberOfLines={2}>
           {reason}
         </Text>
@@ -892,8 +1304,8 @@ export default function FocusModeScreen() {
       </View>
 
       {/* Keep the timer mounted beneath the Study Buddy conversation. */}
-      <View style={styles.timerContainer}>
-        <View style={styles.timerRing}>
+      <View style={[styles.timerContainer, { minHeight: RING_SIZE + 44 }]}>
+        <View style={[styles.timerRing, { width: RING_SIZE, height: RING_SIZE }]}>
           <Svg
             width={RING_SIZE}
             height={RING_SIZE}
@@ -947,22 +1359,6 @@ export default function FocusModeScreen() {
           activeOpacity={0.8}
         >
           <Text style={styles.studyBuddyEntryText}>Ask Study Buddy</Text>
-        </TouchableOpacity>
-      )}
-
-      {identityReady && !!(params.backlogItemId || resolvedSession?.backlog_item_id) && (
-        <TouchableOpacity
-          accessibilityRole="button"
-          accessibilityLabel="Try a Focus Shield knowledge challenge"
-          onPress={() => {
-            focusShieldPausedSession.current = phase === "focusing";
-            if (focusShieldPausedSession.current) pauseForChallenge();
-            setFocusShieldOpen(true);
-          }}
-          style={[styles.shieldEntry, { backgroundColor: colors.accentSoft, borderColor: colors.border }]}
-          activeOpacity={0.8}
-        >
-          <Text style={[styles.shieldEntryText, { color: colors.accentSoftForeground }]}>Try a Focus Shield challenge</Text>
         </TouchableOpacity>
       )}
 
@@ -1086,12 +1482,10 @@ export default function FocusModeScreen() {
       {focusShieldOpen ? <FocusShieldChallenge
         key={`${authUserId}:${sessionId}:${params.backlogItemId || resolvedSession?.backlog_item_id || ""}:${className || ""}:${boardName || ""}`}
         visible={focusShieldOpen}
-        onClose={() => {
-          setFocusShieldOpen(false);
-          const shouldResume = focusShieldPausedSession.current;
-          focusShieldPausedSession.current = false;
-          if (shouldResume && phase === "paused_by_user" && appState === "active" && identityReady && !focusLeaseError && !completionSavedRef.current) void handleResume();
-        }}
+        onClose={resumeAfterCancelledExit}
+        onCorrect={confirmAuthorizedExit}
+        onLeaveIncomplete={leaveFocusWithoutCompleting}
+        onEmergencyExit={askEmergencyExit}
         userId={authUserId}
         backlogItemId={params.backlogItemId || resolvedSession?.backlog_item_id || ""}
         taskTitle={taskTitle}
@@ -1099,7 +1493,7 @@ export default function FocusModeScreen() {
         className={className}
         boardName={boardName}
       /> : null}
-    </View>
+    </ScrollView>
   );
 }
 
@@ -1123,6 +1517,28 @@ const styles = StyleSheet.create({
     alignItems: "center",
     paddingHorizontal: 32,
     gap: 12,
+  },
+  recoveryScroll: {
+    flex: 1,
+  },
+  recoveryScrollContent: {
+    flexGrow: 1,
+    alignItems: "center",
+    justifyContent: "flex-start",
+    paddingHorizontal: 20,
+    paddingTop: 20,
+    paddingBottom: 40,
+    gap: 12,
+  },
+  diagnosticsToggle: {
+    minHeight: 44,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+  },
+  diagnosticsDetails: {
+    paddingTop: 12,
   },
   errorTitle: {
     color: "#F8FAFC",
@@ -1412,11 +1828,16 @@ const styles = StyleSheet.create({
   },
 
   // ── Focus timer ──
+  focusContent: {
+    flexGrow: 1,
+    alignItems: "center",
+    paddingBottom: 24,
+  },
   sessionInfo: {
     alignItems: "center",
-    paddingTop: 40,
-    paddingHorizontal: 32,
-    gap: 6,
+    width: "100%",
+    paddingHorizontal: 24,
+    gap: 8,
   },
   sessionReason: {
     color: "#F8FAFC",
@@ -1437,13 +1858,15 @@ const styles = StyleSheet.create({
     textAlign: "center",
   },
   timerContainer: {
-    flex: 1,
     justifyContent: "center",
     alignItems: "center",
+    width: "100%",
+    flexGrow: 1,
+    flexShrink: 0,
+    marginTop: 14,
+    marginBottom: 10,
   },
   timerRing: {
-    width: 200,
-    height: 200,
     justifyContent: "center",
     alignItems: "center",
     position: "relative",
@@ -1486,37 +1909,29 @@ const styles = StyleSheet.create({
     color: "#94A3B8",
     fontSize: 15,
     textAlign: "center",
-    paddingHorizontal: 40,
-    marginBottom: 20,
+    paddingHorizontal: 28,
+    marginTop: 12,
+    marginBottom: 18,
     lineHeight: 22,
+    maxWidth: 420,
   },
   controls: {
+    width: "100%",
     paddingHorizontal: 32,
-    paddingBottom: 40,
+    paddingBottom: 20,
     gap: 12,
   },
   studyBuddyEntry: {
     alignSelf: "center",
     paddingHorizontal: 18,
     paddingVertical: 8,
+    marginTop: 8,
     marginBottom: 4,
   },
   studyBuddyEntryText: {
     color: "#93C5FD",
     fontSize: 13,
     fontWeight: "600",
-  },
-  shieldEntry: {
-    alignSelf: "center",
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    marginBottom: 4,
-    borderWidth: 1,
-    borderRadius: 999,
-  },
-  shieldEntryText: {
-    fontSize: 13,
-    fontWeight: "700",
   },
   controlButton: {
     backgroundColor: "#334155",
